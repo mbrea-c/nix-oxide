@@ -50,7 +50,7 @@ fn imports_keep_types_and_paths_when_output_moves() {
 #[test]
 fn aliases_records_lists_and_lazy_boundary_checks() {
     let w = Workspace::new();
-    w.write("policy.ox","type Config = { ports: Ports, enabled: Bool }; type Ports = List<Int>; (cfg: Config) => { inheritPorts = cfg.ports; enabled = cfg.enabled; }");
+    w.write("policy.ox","interface Config { ports: Ports; enabled: Bool; } type Ports = List<Int>; (cfg: Config) => { inheritPorts = cfg.ports; enabled = cfg.enabled; }");
     ok(w.cli(&["compile", "policy.ox"]));
     let call =
         "(import ./policy.nix { ports = [ 22 false ]; enabled = true; extra = throw \"unused\"; })";
@@ -106,7 +106,19 @@ fn diagnostics_cover_parse_names_types_fields_and_cycles() {
         ("type A = Missing; true", "unknown type Missing"),
         ("type A = B; type B = A; 1", "cyclic type alias"),
         ("type Int = Bool; 1", "duplicate type"),
-        ("type A = {x: Int, x: Bool}; 1", "duplicate field"),
+        ("(a: {x: Int, x: Bool}) => a", "duplicate field"),
+        (
+            "type Host = { port: Int }; 1",
+            "declare record fields in an interface",
+        ),
+        (
+            "type Hosts = List<{ port: Int }>; 1",
+            "declare record fields in an interface",
+        ),
+        (
+            "interface A {} type B = A & { port: Int }; 1",
+            "declare record fields in an interface",
+        ),
         ("{ a.b = 1; a = {}; }", "conflicting attribute"),
         ("{ a = {}; a.b = 1; }", "conflicting attribute"),
         ("(x: { a: Int }) => x.missing", "unknown field missing"),
@@ -226,8 +238,8 @@ fn formatting_wraps_calls_lambdas_and_lists_at_the_requested_display_width() {
 #[test]
 fn formatter_separates_top_level_items_by_one_blank_line() {
     let w = Workspace::new();
-    let source = "type Port=Int;type Host={port:Port}; # host\n\n\n# Configuration\nlet a=1;b=2;in{x=a;y=b;}";
-    let expected = "type Port = Int;\n\ntype Host = {\n  port: Port\n}; # host\n\n# Configuration\nlet\n  a = 1;\n  b = 2;\nin {\n  x = a;\n  y = b;\n}\n";
+    let source = "type Port=Int;interface Host{port:Port;} # host\n\n\n# Configuration\nlet a=1;b=2;in{x=a;y=b;}";
+    let expected = "type Port = Int;\n\ninterface Host {\n  port: Port;\n} # host\n\n# Configuration\nlet\n  a = 1;\n  b = 2;\nin {\n  x = a;\n  y = b;\n}\n";
     for input in [source, expected] {
         assert_eq!(ok(w.stdin(&["fmt", "-"], input.as_bytes())), expected);
     }
@@ -236,13 +248,14 @@ fn formatter_separates_top_level_items_by_one_blank_line() {
 #[test]
 fn formatting_is_idempotent_preserves_comments_and_meaning() {
     let w = Workspace::new();
-    let src = "type Opt={ n:Int }; # options\nlet f=(x:Opt)=>x.n+1;in{# kept\nanswer=f({n=41;});}";
+    let src =
+        "interface Opt{ n:Int; } # options\nlet f=(x:Opt)=>x.n+1;in{# kept\nanswer=f({n=41;});}";
     w.write("entry.ox", src);
     fails(w.cli(&["fmt", "--check", "entry.ox"]), "needs formatting");
     let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
     ok(w.cli(&["fmt", "entry.ox"]));
     assert_eq!(expected, w.read("entry.ox"));
-    assert!(expected.contains("; # options\n") && expected.contains("{ # kept\n"));
+    assert!(expected.contains("} # options\n") && expected.contains("{ # kept\n"));
     ok(w.cli(&["fmt", "--check", "entry.ox"]));
     assert_eq!(expected, ok(w.stdin(&["fmt", "-"], expected.as_bytes())));
     ok(w.cli(&["compile", "entry.ox"]));

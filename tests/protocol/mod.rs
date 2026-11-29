@@ -71,7 +71,7 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("colors.ox")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let source = "type Opt = { if: Int };\r\nlet f = (x: Opt) => x.if + 1;\r\nin { \"🦊\" = f({ if = 2; }); file = import ./old.nix; } # 尾";
+    let source = "interface Opt { if: Int; }\r\nlet f = (x: Opt) => x.if + 1;\r\nin { \"🦊\" = f({ if = 2; }); file = import ./old.nix; } # 尾";
     let broken = "🦊 \"unfinished\r\n# still highlighted\r\ntrue";
     let tokens = |id| json!({"id":id,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}});
     let mut requests = vec![
@@ -91,9 +91,8 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
     assert_eq!(provider["full"], true);
     let legend = &provider["legend"]["tokenTypes"];
     let expected = [
-        ("type", "keyword"),
+        ("interface", "keyword"),
         ("Opt", "type"),
-        ("=", "operator"),
         ("if", "property"),
         ("Int", "type"),
         ("let", "keyword"),

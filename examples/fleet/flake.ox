@@ -1,8 +1,8 @@
 # Local flake inputs keep the whole example usable offline.
-type Host = {
-  port: Int,
-  enabled: Bool
-};
+interface Host {
+  port: Int;
+  enabled: Bool;
+}
 
 {
   description = "Laptop configuration";

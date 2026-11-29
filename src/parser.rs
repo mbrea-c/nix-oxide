@@ -182,7 +182,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         }
         if keyword.text == "type" {
             p.expect("=")?;
-            aliases.insert(name, p.annotation()?);
+            aliases.insert(name, p.annotation(TypeContext::Alias)?);
             p.expect(";")?;
         } else {
             interfaces.insert(name, p.interface(key)?);
@@ -199,6 +199,12 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         declaration_ends,
         body,
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeContext {
+    Alias,
+    Annotation,
 }
 
 struct Parser<'a, 'm> {
@@ -288,7 +294,7 @@ impl<'a> Parser<'a, '_> {
                 methods.push(self.method(member, true)?);
             } else {
                 self.expect(":")?;
-                fields.push((member, self.annotation()?));
+                fields.push((member, self.annotation(TypeContext::Annotation)?));
             }
             self.expect(";")?;
         }
@@ -316,7 +322,7 @@ impl<'a> Parser<'a, '_> {
                 ));
             }
             let annotation = if self.take(":") {
-                Some(self.annotation()?)
+                Some(self.annotation(TypeContext::Annotation)?)
             } else {
                 None
             };
@@ -325,7 +331,7 @@ impl<'a> Parser<'a, '_> {
         self.expect(")")?;
         let result = if declaration || self.cur().text == ":" {
             self.expect(":")?;
-            Some(self.annotation()?)
+            Some(self.annotation(TypeContext::Annotation)?)
         } else {
             None
         };
@@ -343,15 +349,15 @@ impl<'a> Parser<'a, '_> {
             body,
         })
     }
-    fn annotation(&mut self) -> Result<Annotation> {
-        let first = self.type_atom()?;
+    fn annotation(&mut self, context: TypeContext) -> Result<Annotation> {
+        let first = self.type_atom(context)?;
         if !self.take("&") {
             return Ok(first);
         }
         let start = first.span.start;
         let mut parts = vec![first];
         loop {
-            parts.push(self.type_atom()?);
+            parts.push(self.type_atom(context)?);
             if !self.take("&") {
                 break;
             }
@@ -361,15 +367,23 @@ impl<'a> Parser<'a, '_> {
             form: TypeForm::Intersection(parts),
         })
     }
-    fn type_atom(&mut self) -> Result<Annotation> {
+    fn type_atom(&mut self, context: TypeContext) -> Result<Annotation> {
         let start = self.cur().span.start;
+        if context == TypeContext::Alias && self.cur().text == "{" {
+            return Err(self.error(
+                "declare record fields in an interface. A type alias can refer to it by name",
+            ));
+        }
         let form = if self.take("{") {
             let mut fields = BTreeMap::new();
             while !self.take("}") {
                 let span = self.cur().span.clone();
                 let k = self.key()?.name;
                 self.expect(":")?;
-                if fields.insert(k.clone(), self.annotation()?).is_some() {
+                if fields
+                    .insert(k.clone(), self.annotation(context)?)
+                    .is_some()
+                {
                     return Err(Error::at(span, format!("duplicate field {k}")));
                 }
                 if !self.take(",") {
@@ -381,7 +395,7 @@ impl<'a> Parser<'a, '_> {
         } else if self.cur().text == "List" {
             self.name(NameRole::Type)?;
             self.expect("<")?;
-            let t = self.annotation()?;
+            let t = self.annotation(context)?;
             self.expect(">")?;
             TypeForm::List(Box::new(t))
         } else {
@@ -445,7 +459,7 @@ impl<'a> Parser<'a, '_> {
                 e.span.end = self.tokens[self.i - 1].span.end;
                 continue;
             } else if self.take("as") {
-                Form::Cast(Box::new(e), self.annotation()?)
+                Form::Cast(Box::new(e), self.annotation(TypeContext::Annotation)?)
             } else {
                 break;
             };
@@ -520,7 +534,7 @@ impl<'a> Parser<'a, '_> {
                         return Err(Error::at(span, format!("duplicate parameter {param}")));
                     }
                     let ty = if self.take(":") {
-                        Some(self.annotation()?)
+                        Some(self.annotation(TypeContext::Annotation)?)
                     } else {
                         None
                     };

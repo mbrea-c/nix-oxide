@@ -68,10 +68,10 @@ Importing the file gives you that value. For example, this file exports a
 function.
 
 ```text
-type Options = {
-  enabled: Bool,
-  port: Int,
-};
+interface Options {
+  enabled: Bool;
+  port: Int;
+}
 
 (options: Options) => {
   services.openssh.enable = options.enabled;
@@ -81,8 +81,10 @@ type Options = {
 
 - **Types.** Use `Bool`, `Int` (signed 64-bit), `String`, `Path`, `Dyn`,
   `List<T>`, and structural records. A record annotation describes required
-  fields and accepts extra fields. Aliases are file-local and can refer to later
-  aliases.
+  fields and accepts extra fields. Declare named record shapes with `interface`.
+  Use `type` to alias existing types, as in `type Port = Int;`,
+  `type Hosts = List<Host>;`, or `type View = Named & Ports;`. Aliases are
+  file-local and can refer to later declarations.
 - **Values.** Use records with dotted or quoted keys, comma-separated lists,
   relative paths, integer addition, and `if … then … else …`. Strings use JSON
   escapes and literal text. Use `#` for line comments.
