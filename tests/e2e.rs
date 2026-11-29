@@ -1,0 +1,271 @@
+mod protocol;
+mod support;
+
+use serde_json::json;
+use std::{fs, path::Path};
+use support::{Workspace, fails, ok, run};
+
+#[test]
+fn cli_help_version_and_usage_errors() {
+    let w = Workspace::new();
+    assert_eq!(ok(w.cli(&[])).trim_end(), ok(w.cli(&["--help"])).trim_end());
+    let compile_help = ok(w.cli(&["compile", "--help"]));
+    assert_eq!(compile_help, ok(w.cli(&["help", "compile"])));
+    assert!(compile_help.contains("--check") && compile_help.contains("-o"));
+    assert_eq!(
+        ok(w.cli(&["-V"])).trim(),
+        concat!("nix-oxide ", env!("CARGO_PKG_VERSION"))
+    );
+
+    for args in [
+        &["compile", "-o"][..],
+        &["check", "--check"],
+        &["lsp", "extra"],
+    ] {
+        assert_eq!(w.cli(args).status.code(), Some(2), "{args:?}");
+    }
+    fails(w.cli(&["fmt", "--check", "-"]), "use fmt - on its own");
+}
+
+#[test]
+fn imports_keep_types_and_paths_when_output_moves() {
+    let w = Workspace::new();
+    w.write("data/settings.nix", "{ n = 10; }");
+    w.write("lib/add.ox", "(x: Int) => x + 1");
+    w.write("entry.ox","let f = import ./lib/add.ox; cfg = import ./data/settings.nix; in { value = f(cfg.n); file = ./data/settings.nix; }");
+    fs::create_dir(w.0.join("out here")).unwrap();
+    assert!(ok(w.cli(&["check", "entry.ox"])).contains("value: Int"));
+    ok(w.cli(&["compile", "entry.ox", "-o", "out here/result.nix"]));
+    assert!(w.0.join("lib/add.nix").exists());
+    assert_eq!(
+        w.eval(
+            r#"let r = import (./. + "/out here/result.nix"); in [ r.value (import r.file).n ]"#
+        ),
+        json!([11, 10])
+    );
+    w.write("entry.ox", r#"(import ./lib/add.ox)("wrong")"#);
+    fails(w.cli(&["check", "entry.ox"]), "expected Int, found String");
+}
+
+#[test]
+fn aliases_records_lists_and_lazy_boundary_checks() {
+    let w = Workspace::new();
+    w.write("policy.ox","type Config = { ports: Ports, enabled: Bool }; type Ports = List<Int>; (cfg: Config) => { inheritPorts = cfg.ports; enabled = cfg.enabled; }");
+    ok(w.cli(&["compile", "policy.ox"]));
+    let call =
+        "(import ./policy.nix { ports = [ 22 false ]; enabled = true; extra = throw \"unused\"; })";
+    assert_eq!(
+        w.eval(&format!("builtins.head {call}.inheritPorts")),
+        json!(22)
+    );
+    fails(
+        w.nix(&format!("builtins.elemAt {call}.inheritPorts 1")),
+        "cfg.ports[]: expected Int",
+    );
+    assert_eq!(
+        w.eval("(import ./policy.nix { enabled = true; }).enabled"),
+        json!(true)
+    );
+    fails(
+        w.nix("(import ./policy.nix { enabled = true; }).inheritPorts"),
+        "missing required field",
+    );
+    fails(w.nix("(import ./policy.nix 42).enabled"), "expected {");
+    w.write("old.nix", "{ value = false; }");
+    w.write("entry.ox", "(import ./old.nix).value as Int");
+    ok(w.cli(&["compile", "entry.ox"]));
+    fails(
+        w.nix("import ./entry.nix"),
+        "entry.ox:1: cast: expected Int",
+    );
+}
+
+#[test]
+fn conditional_and_dynamic_addition_preserve_types() {
+    let w = Workspace::new();
+    w.write(
+        "entry.ox",
+        "(opts) => if opts.enabled then opts.port + 2 else 22",
+    );
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(w.eval("import ./entry.nix { enabled = false; }"), json!(22));
+    assert_eq!(
+        w.eval("import ./entry.nix { enabled = true; port = 20; }"),
+        json!(22)
+    );
+    fails(
+        w.nix(r#"import ./entry.nix { enabled = true; port = "20"; }"#),
+        "addition: expected Int",
+    );
+}
+
+#[test]
+fn diagnostics_cover_parse_names_types_fields_and_cycles() {
+    let w = Workspace::new();
+    for (source, error) in [
+        ("type A = Missing; true", "unknown type Missing"),
+        ("type A = B; type B = A; 1", "cyclic type alias"),
+        ("type Int = Bool; 1", "duplicate type"),
+        ("type A = {x: Int, x: Bool}; 1", "duplicate field"),
+        ("{ a.b = 1; a = {}; }", "conflicting attribute"),
+        ("{ a = {}; a.b = 1; }", "conflicting attribute"),
+        ("(x: { a: Int }) => x.missing", "unknown field missing"),
+        (
+            "((x: { a: Int }) => x.a)({ a = true; })",
+            "expected { a: Int }",
+        ),
+        ("[42, true]", "incompatible types"),
+        ("if 0 then 1 else 2", "expected Bool"),
+        ("1(2)", "cannot call Int"),
+        ("true.x", "cannot select"),
+        ("1 as String", "expected String"),
+        ("let x = 1; in\n bad", "entry.ox:2:2: unknown variable"),
+        ("{ unfinished = true }", "expected ';'"),
+        ("import ./missing.nix", "missing Nix import"),
+        ("42 43", "expected end of file"),
+    ] {
+        w.write("entry.ox", source);
+        fails(w.cli(&["compile", "entry.ox"]), error);
+        assert!(!w.0.join("entry.nix").exists());
+    }
+    w.write("entry.ox", "import ./other.ox");
+    w.write("other.ox", "import ./entry.ox");
+    fails(w.cli(&["check", "entry.ox"]), "cyclic import");
+    w.write("flake.ox", "{ outputs = 42; }");
+    fails(w.cli(&["check"]), "outputs function");
+}
+
+#[test]
+fn generated_files_are_reproducible_and_checked_before_writing() {
+    let w = Workspace::new();
+    w.write("entry.ox", "import ./lib.ox");
+    w.write("lib.ox", "42");
+    fails(
+        w.cli(&["compile", "--check", "entry.ox"]),
+        "missing generated",
+    );
+    ok(w.cli(&["compile", "entry.ox"]));
+    ok(w.cli(&["compile", "--check", "entry.ox"]));
+    let first = w.read("entry.nix");
+    w.write("lib.ox", "41");
+    fails(w.cli(&["compile", "--check", "entry.ox"]), "lib.nix");
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(first, w.read("entry.nix"));
+    assert_eq!(w.eval("import ./entry.nix"), json!(41));
+    w.write("entry.nix", "# hand-written\n1");
+    w.write("lib.ox", "39");
+    fails(w.cli(&["compile", "entry.ox"]), "hand-written");
+    assert_eq!(w.read("entry.nix"), "# hand-written\n1");
+    assert_eq!(w.eval("import ./lib.nix"), json!(41));
+}
+
+#[test]
+fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
+    let w = Workspace::new();
+    w.write(
+        "entry.ox",
+        r#"let x = base + 1; base = 1; f = (raw: Int) => (v: Int) => raw + v; in {
+        "if".value = f(x)(20); text = "${literal}\\\"\n🦊"; min = -9223372036854775808;
+    }"#,
+    );
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(
+        w.eval("import ./entry.nix"),
+        json!({"if":{"value":22},"text":"${literal}\\\"\n🦊","min":i64::MIN})
+    );
+}
+
+#[test]
+fn formatting_is_idempotent_preserves_comments_and_meaning() {
+    let w = Workspace::new();
+    let src = "type Opt={ n:Int }; # options\nlet f=(x:Opt)=>x.n+1;in{# kept\nanswer=f({n=41;});}";
+    w.write("entry.ox", src);
+    fails(w.cli(&["fmt", "--check", "entry.ox"]), "needs formatting");
+    let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
+    ok(w.cli(&["fmt", "entry.ox"]));
+    assert_eq!(expected, w.read("entry.ox"));
+    assert!(expected.contains("; # options\n") && expected.contains("{ # kept\n"));
+    ok(w.cli(&["fmt", "--check", "entry.ox"]));
+    assert_eq!(expected, ok(w.stdin(&["fmt", "-"], expected.as_bytes())));
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(w.eval("import ./entry.nix"), json!({"answer":42}));
+    w.write("bad.ox", "{ x = ");
+    fails(w.cli(&["fmt", "bad.ox"]), "expected an expression");
+    assert_eq!(w.read("bad.ox"), "{ x = ");
+}
+
+#[test]
+fn let_bindings_see_forward_references_and_respect_nested_scopes() {
+    let w = Workspace::new();
+    w.write(
+        "entry.ox",
+        "let x = f(1); f = (x: Int) => x + y; y = let x = z; z = 40; in x + 1; in x",
+    );
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(w.eval("import ./entry.nix"), json!(42));
+    w.write("entry.ox", "let x = y; y = x; in x");
+    fails(w.cli(&["check", "entry.ox"]), "recursive let binding");
+    w.write("entry.ox", "let x = 1; x = 2; in x");
+    fails(w.cli(&["check", "entry.ox"]), "duplicate let binding x");
+}
+
+#[test]
+fn formatter_keeps_selection_after_literal_import_paths() {
+    let w = Workspace::new();
+    w.write("old.nix", "{ field = 42; }");
+    w.write("entry.ox", "import ./old.nix  .field");
+    ok(w.cli(&["fmt", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(w.eval("import ./entry.nix"), json!(42));
+}
+
+#[test]
+fn published_examples_interoperate_in_all_three_directions_offline() {
+    let w = Workspace::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for file in [
+        "fleet/flake.ox",
+        "fleet/policy/flake.ox",
+        "legacy/service.ox",
+    ] {
+        ok(run(
+            &root,
+            env!("CARGO_BIN_EXE_nix-oxide"),
+            &["compile", "--check", file],
+        ));
+    }
+    for file in [
+        "fleet/flake.nix",
+        "fleet/flake.lock",
+        "fleet/policy/flake.nix",
+        "fleet/policy/ssh.nix",
+        "fleet/inventory/flake.nix",
+    ] {
+        w.write(file, &fs::read_to_string(root.join(file)).unwrap());
+    }
+    let eval_flake = |s: &str| {
+        let out = ok(run(
+            &w.0,
+            "nix",
+            &[
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "eval",
+                "--offline",
+                "--no-write-lock-file",
+                "--json",
+                s,
+            ],
+        ));
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()
+    };
+    assert_eq!(
+        eval_flake("path:./fleet#nixosModules.default.services.openssh.ports"),
+        json!([2222])
+    );
+    w.write("flake.nix",r#"{
+        inputs.policy.url = "path:./fleet/policy";
+        outputs = { self, policy }: { lib.ports = (policy.lib.ssh { enabled = true; port = 2022; }).services.openssh.ports; };
+    }"#);
+    assert_eq!(eval_flake("path:.#lib.ports"), json!([2022]));
+}

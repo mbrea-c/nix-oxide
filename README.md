@@ -1,0 +1,166 @@
+# nix-oxide
+
+Write a configuration in `.ox`, check its types, and compile it to ordinary Nix.
+You can use a single generated file in an existing configuration or publish a
+complete flake. Consumers of the generated files only need Nix.
+
+## Install or develop with Nix
+
+From this checkout, `nix build` builds the CLI and LSP, and
+`nix run . -- --help` runs the CLI. Use `nix develop` for Cargo, rustc, rustfmt,
+Clippy, and Nix. With direnv’s shell hook enabled, run `direnv allow` once to
+activate that shell when you enter the project.
+
+For a local checkout at `~/src/nix-oxide`, add this input to your dotfiles’
+`flake.nix`. Adjust the absolute path for your account. A published Git flake
+URL can replace the local path.
+
+```nix
+inputs.nix-oxide = {
+  url = "path:/home/manuel/src/nix-oxide";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+In a Home Manager module with `inputs` and `pkgs` in scope, add the package to `home.packages`.
+
+```nix
+home.packages = [ inputs.nix-oxide.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+```
+
+The same package can go in `environment.systemPackages` on NixOS. When you
+update the local compiler, refresh the consumer’s lock with
+`nix flake update nix-oxide`. For a committed local checkout,
+`git+file:///home/manuel/src/nix-oxide` restricts the input to Git source files.
+
+## Try the fleet example
+
+From the repository root, run these commands with Rust and Cargo installed.
+
+```sh
+cargo build --locked
+target/debug/nix-oxide check examples/fleet/policy/ssh.ox
+target/debug/nix-oxide compile examples/fleet/policy/flake.ox
+target/debug/nix-oxide compile examples/fleet/flake.ox
+nix --extra-experimental-features 'nix-command flakes' eval --offline --json \
+  'path:./examples/fleet#nixosModules.default.services.openssh'
+```
+
+The result is `{"enable":true,"ports":[2222]}`. The fleet combines an inventory
+published by a hand-written Nix flake with an SSH policy published by an Oxide
+flake. Both inputs are local, so running the flake uses no network.
+[Fleet configuration](examples/fleet/flake.ox) ·
+[Nix inventory](examples/fleet/inventory/flake.nix) ·
+[SSH policy](examples/fleet/policy/ssh.ox)
+
+For a single-file migration, try the legacy example. It imports settings from a
+hand-written Nix file, checks the port, and adds an offset.
+
+```sh
+target/debug/nix-oxide compile examples/legacy/service.ox
+nix-instantiate --eval --strict --json examples/legacy/service.nix
+```
+
+## Writing Oxide
+
+A file contains zero or more type declarations followed by one value expression.
+Importing the file gives you that value. For example, this file exports a
+function.
+
+```text
+type Options = {
+  enabled: Bool,
+  port: Int,
+};
+
+(options: Options) => {
+  services.openssh.enable = options.enabled;
+  services.openssh.ports = [options.port];
+}
+```
+
+- **Types.** Use `Bool`, `Int` (signed 64-bit), `String`, `Path`, `Dyn`,
+  `List<T>`, and structural records. A record annotation describes required
+  fields and accepts extra fields. Aliases are file-local and can refer to later
+  aliases.
+- **Values.** Use records with dotted or quoted keys, comma-separated lists,
+  relative paths, integer addition, and `if … then … else …`. Strings use JSON
+  escapes and literal text. Use `#` for line comments.
+- **Functions and bindings.** Write `(x: Int) => x + 1` and call it with
+  `f(41)`. The checker infers return types. An unannotated parameter has type
+  `Dyn`. Names in a `let … in …` group share a scope and can be referenced
+  before their definition. This version diagnoses cycles in bindings, aliases,
+  and Oxide imports.
+- **Local imports.** An `import ./ssh.ox` carries its inferred type into the
+  importing file. An `import ./settings.nix` has type `Dyn`. Use an expression
+  such as `settings.port as Int` to check a dynamic value. The compiler rejects
+  a statically known mismatch before it writes output.
+- **Lazy checks.** Generated functions check annotated arguments when Nix
+  demands them. A record field or list element can be checked individually.
+  Reading the SSH port leaves unrelated settings unevaluated.
+
+## Commands
+
+Install the binary on your path with `cargo install --locked --path .`.
+
+| Command                                | Behavior                                                                                        |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `nix-oxide check [file.ox]`            | Check the local import graph and print the inferred type.                                       |
+| `nix-oxide compile [file.ox]`          | Emit a sibling `.nix` file for the entry point and each imported Oxide source.                  |
+| `nix-oxide compile file.ox -o out.nix` | Choose the entry point’s output path. References in that file are relative to its new location. |
+| `nix-oxide compile --check [file.ox]`  | Exit unsuccessfully if any generated file is missing or stale.                                  |
+| `nix-oxide fmt file.ox …`              | Format one or more sources in place, preserving comments.                                       |
+| `nix-oxide fmt --check file.ox …`      | Report files that need formatting.                                                              |
+| `nix-oxide fmt -`                      | Read source on stdin and print formatted source on stdout.                                      |
+| `nix-oxide lsp`                        | Run the language server over stdio.                                                             |
+
+The default entry point is `./flake.ox`. It contains an attribute set with an
+`outputs` function. Publish the generated `flake.nix` and its generated imports
+alongside your sources. Build each Oxide input flake in its own project. Nix
+resolves the flake inputs and maintains `flake.lock`. In this prototype all
+**flake inputs** enter the language as `Dyn`, including inputs produced by
+another Oxide project. Static type sharing currently works between local `.ox`
+file imports.
+
+## Editor support
+
+Associate `*.ox` with the language ID `nix-oxide` and configure a stdio language
+server with the command `["nix-oxide", "lsp"]`. The server provides semantic
+highlighting, publishes parse and type diagnostics, shows inferred expression
+types on hover, and supports document formatting. It checks unsaved buffers,
+including imports open in the same editor. The CLI and LSP use the same
+formatter.
+
+For Neovim 0.11 or later, add this to your Lua configuration after installing
+the binary.
+
+```lua
+vim.filetype.add({ extension = { ox = "nix-oxide" } })
+vim.lsp.config("nix_oxide", {
+  cmd = { "nix-oxide", "lsp" },
+  filetypes = { "nix-oxide" },
+})
+vim.lsp.enable("nix_oxide")
+```
+
+Neovim requests semantic tokens when the server attaches. Its colorscheme
+supplies the colors for keywords, types, parameters, functions, properties,
+literals, comments, and operators. This works without a Tree-sitter parser. Run
+`:Inspect` on a token to see its `@lsp.type.*` highlight group.
+
+Use `K` over an expression to see its type and `:lua vim.lsp.buf.format()` to
+format the current buffer.
+[Neovim LSP documentation](https://neovim.io/doc/user/lsp/)
+
+## Testing
+
+```sh
+cargo test --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+The end-to-end suite requires `nix` with flakes support and `nix-instantiate` on
+your path. It launches the binary, evaluates generated files with Nix, exercises
+all three flake dependency directions offline, and exchanges framed JSON-RPC
+messages with a running language server.

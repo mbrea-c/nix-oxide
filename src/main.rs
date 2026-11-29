@@ -1,0 +1,205 @@
+mod check;
+mod format;
+mod lsp;
+mod parser;
+mod project;
+mod semantic;
+mod syntax;
+
+use clap::{CommandFactory, Parser, Subcommand};
+use project::{Buffers, HEADER, Project, absolute};
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::{fs, io};
+
+/// Typed configuration that compiles to Nix
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check the local import graph and print the inferred type
+    Check {
+        #[arg(default_value = "flake.ox", value_name = "FILE.ox")]
+        file: PathBuf,
+    },
+    /// Compile the local import graph to Nix
+    Compile {
+        #[arg(default_value = "flake.ox", value_name = "FILE.ox")]
+        file: PathBuf,
+        /// Set the output path for the entry point
+        #[arg(short = 'o', value_name = "FILE.nix")]
+        output: Option<PathBuf>,
+        /// Verify that generated files are current
+        #[arg(long)]
+        check: bool,
+    },
+    /// Format source files in place, or pass - to format stdin to stdout
+    Fmt {
+        #[arg(default_value = "flake.ox", value_name = "FILE.ox")]
+        files: Vec<PathBuf>,
+        /// Check whether the files are formatted
+        #[arg(long)]
+        check: bool,
+    },
+    /// Start the language server over stdio
+    Lsp,
+}
+
+type CliResult<T> = Result<T, String>;
+
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let result = (|| {
+        f.write_all(text.as_bytes())?;
+        if let Ok(meta) = fs::metadata(path) {
+            f.set_permissions(meta.permissions())?
+        }
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn input(path: &Path) -> CliResult<PathBuf> {
+    if path.extension().is_none_or(|s| s != "ox") {
+        return Err(format!(
+            "expected an .ox source file, got {}",
+            path.display()
+        ));
+    }
+    Ok(absolute(path))
+}
+
+fn fmt_files(files: &[PathBuf], check: bool) -> CliResult<()> {
+    let stdin = Path::new("-");
+    if files.iter().any(|path| path == stdin) && (check || files.len() != 1) {
+        return Err("use fmt - on its own".into());
+    }
+    let mut stale = Vec::new();
+    for file in files {
+        let name = file.display();
+        let mut source = String::new();
+        if file == stdin {
+            io::stdin()
+                .read_to_string(&mut source)
+                .map_err(|e| e.to_string())?;
+        } else {
+            source = fs::read_to_string(input(file)?).map_err(|e| format!("{name}: {e}"))?
+        }
+        let formatted = format::format(&source).map_err(|e| {
+            let (line, col) = project::position(&source, e.span.start);
+            format!("{name}:{}:{}: {}", line + 1, col + 1, e.message)
+        })?;
+        if file == stdin {
+            print!("{formatted}")
+        } else if source != formatted {
+            if check {
+                stale.push(name.to_string())
+            } else {
+                replace(&input(file)?, &formatted).map_err(|e| format!("{name}: {e}"))?
+            }
+        }
+    }
+    if stale.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("needs formatting: {}", stale.join(", ")))
+    }
+}
+
+fn check_file(file: &Path) -> CliResult<()> {
+    let path = input(file)?;
+    let buffers = Buffers::new();
+    let ty = Project::new(&buffers)
+        .load(&path, &path.with_extension("nix"))
+        .map_err(|d| d.render())?;
+    println!("{ty}");
+    Ok(())
+}
+
+fn compile(file: &Path, dest: Option<&Path>, verify: bool) -> CliResult<()> {
+    let path = input(file)?;
+    let output = dest.map_or_else(|| path.with_extension("nix"), absolute);
+    if output.extension().is_none_or(|s| s != "nix") {
+        return Err("output must have a .nix extension".into());
+    }
+    let buffers = Buffers::new();
+    let mut project = Project::new(&buffers);
+    project.load(&path, &output).map_err(|d| d.render())?;
+    let mut targets = BTreeSet::new();
+    let mut changed = Vec::new();
+    for f in project.files.values() {
+        if !targets.insert(&f.output) {
+            return Err(format!("conflicting output {}", f.output.display()));
+        }
+        match fs::read_to_string(&f.output) {
+            Ok(old) if old == f.code => continue,
+            Ok(old) if !old.starts_with(HEADER) => {
+                return Err(format!(
+                    "{} is hand-written; choose a different output",
+                    f.output.display()
+                ));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", f.output.display()));
+            }
+            _ => changed.push(f),
+        }
+    }
+    if verify && !changed.is_empty() {
+        return Err(format!(
+            "stale or missing generated files: {}",
+            changed
+                .iter()
+                .map(|f| f.output.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for f in changed {
+        replace(&f.output, &f.code).map_err(|e| format!("{}: {e}", f.output.display()))?;
+    }
+    Ok(())
+}
+
+fn run() -> CliResult<()> {
+    match Cli::parse().command {
+        Some(Command::Check { file }) => check_file(&file),
+        Some(Command::Compile {
+            file,
+            output,
+            check,
+        }) => compile(&file, output.as_deref(), check),
+        Some(Command::Fmt { files, check }) => fmt_files(&files, check),
+        Some(Command::Lsp) => lsp::run().map_err(|e| e.to_string()),
+        None => Cli::command().print_help().map_err(|e| e.to_string()),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

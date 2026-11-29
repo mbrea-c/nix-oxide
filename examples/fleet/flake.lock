@@ -1,0 +1,34 @@
+{
+  "nodes": {
+    "inventory": {
+      "locked": {
+        "path": "./inventory",
+        "type": "path"
+      },
+      "original": {
+        "path": "./inventory",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "policy": {
+      "locked": {
+        "path": "./policy",
+        "type": "path"
+      },
+      "original": {
+        "path": "./policy",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "root": {
+      "inputs": {
+        "inventory": "inventory",
+        "policy": "policy"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

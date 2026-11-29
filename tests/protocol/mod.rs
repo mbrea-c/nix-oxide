@@ -1,0 +1,203 @@
+use crate::support::{Workspace, ok};
+use serde_json::{Value, json};
+use url::Url;
+
+fn session(w: &Workspace, messages: Vec<Value>) -> Vec<Value> {
+    let mut stdin = Vec::new();
+    for mut msg in messages {
+        msg["jsonrpc"] = json!("2.0");
+        let body = serde_json::to_vec(&msg).unwrap();
+        stdin.extend(format!("Content-Length: {}\r\n\r\n", body.len()).bytes());
+        stdin.extend(body);
+    }
+    let output = ok(w.stdin(&["lsp"], &stdin));
+    let mut frames = Vec::new();
+    let mut rest = output.as_str();
+    while !rest.is_empty() {
+        let (header, tail) = rest.split_once("\r\n\r\n").unwrap();
+        let length = header
+            .strip_prefix("Content-Length: ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (body, next) = tail.split_at(length);
+        frames.push(serde_json::from_str(body).unwrap());
+        rest = next;
+    }
+    frames
+}
+fn response(frames: &[Value], id: i64) -> &Value {
+    frames.iter().find(|v| v["id"] == id).unwrap()
+}
+fn open(uri: &Url, text: &str) -> Value {
+    json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"version":1,"languageId":"nix-oxide","text":text}}})
+}
+fn shutdown() -> [Value; 2] {
+    [
+        json!({"id":50,"method":"shutdown"}),
+        json!({"method":"exit"}),
+    ]
+}
+// Decode the wire format as an editor would, then compare the text actually
+// covered by each token. UTF-16 slicing also catches offsets into a surrogate pair.
+fn highlights(source: &str, reply: &Value, legend: &Value) -> Vec<(String, String)> {
+    let data = reply["result"]["data"].as_array().unwrap();
+    assert!(data.len().is_multiple_of(5));
+    let lines: Vec<Vec<u16>> = source.lines().map(|s| s.encode_utf16().collect()).collect();
+    let (mut line, mut start, mut end) = (0, 0, 0);
+    let mut result = Vec::new();
+    for fields in data.chunks_exact(5) {
+        let n = |i: usize| fields[i].as_u64().unwrap() as usize;
+        if n(0) != 0 {
+            line += n(0);
+            start = 0;
+            end = 0;
+        }
+        start += n(1);
+        assert!(start >= end && n(2) > 0);
+        end = start + n(2);
+        assert_eq!(n(4), 0);
+        let text = String::from_utf16(&lines[line][start..end]).unwrap();
+        result.push((text, legend[n(3)].as_str().unwrap().to_string()));
+    }
+    result
+}
+
+#[test]
+fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("colors.ox")).unwrap();
+    let doc = json!({"uri":uri.as_str()});
+    let source = "type Opt = { if: Int };\r\nlet f = (x: Opt) => x.if + 1;\r\nin { \"🦊\" = f({ if = 2; }); file = import ./old.nix; } # 尾";
+    let broken = "🦊 \"unfinished\r\n# still highlighted\r\ntrue";
+    let tokens = |id| json!({"id":id,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}});
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, source),
+        tokens(1),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":2},"contentChanges":[{"text":broken}]}}),
+        tokens(2),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":3},"contentChanges":[{"text":""}]}}),
+        tokens(3),
+        json!({"method":"textDocument/didClose","params":{"textDocument":doc}}),
+        tokens(4),
+    ];
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    let provider = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"];
+    assert_eq!(provider["full"], true);
+    let legend = &provider["legend"]["tokenTypes"];
+    let expected = [
+        ("type", "keyword"),
+        ("Opt", "type"),
+        ("=", "operator"),
+        ("if", "property"),
+        ("Int", "type"),
+        ("let", "keyword"),
+        ("f", "function"),
+        ("=", "operator"),
+        ("x", "parameter"),
+        ("Opt", "type"),
+        ("=>", "operator"),
+        ("x", "parameter"),
+        ("if", "property"),
+        ("+", "operator"),
+        ("1", "number"),
+        ("in", "keyword"),
+        ("\"🦊\"", "property"),
+        ("=", "operator"),
+        ("f", "function"),
+        ("if", "property"),
+        ("=", "operator"),
+        ("2", "number"),
+        ("file", "property"),
+        ("=", "operator"),
+        ("import", "keyword"),
+        ("./old.nix", "string"),
+        ("# 尾", "comment"),
+    ]
+    .map(|(a, b)| (a.to_owned(), b.to_owned()));
+    assert_eq!(highlights(source, response(&frames, 1), legend), expected);
+    assert_eq!(
+        highlights(broken, response(&frames, 2), legend),
+        [
+            ("\"unfinished", "string"),
+            ("# still highlighted", "comment"),
+            ("true", "keyword")
+        ]
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+    );
+    assert_eq!(response(&frames, 3)["result"]["data"], json!([]));
+    assert_eq!(response(&frames, 4)["error"]["code"], -32602);
+}
+
+#[test]
+fn stdio_advertises_features_and_formats_the_unsaved_buffer() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("example 💡.ox")).unwrap();
+    let source = "{ text=\"🦊\"; count=42; }";
+    let expected = ok(w.stdin(&["fmt", "-"], source.as_bytes()));
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize","params":{"capabilities":{}}}),
+        open(&uri, source),
+        json!({"id":1,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri.as_str()},"options":{"tabSize":2,"insertSpaces":true}}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":uri.as_str()},"position":{"line":0,"character":source.split_once("42").unwrap().0.encode_utf16().count()}}}),
+        json!({"id":3,"method":"unknown/request"}),
+    ];
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    let caps = &response(&frames, 0)["result"]["capabilities"];
+    assert_eq!(caps["documentFormattingProvider"], true);
+    assert_eq!(caps["textDocumentSync"]["change"], 1);
+    assert_eq!(response(&frames, 1)["result"][0]["newText"], expected);
+    assert_eq!(
+        response(&frames, 1)["result"][0]["range"]["end"]["character"],
+        source.encode_utf16().count()
+    );
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Int");
+    assert_eq!(response(&frames, 3)["error"]["code"], -32601);
+    assert_eq!(response(&frames, 50)["result"], Value::Null);
+}
+
+#[test]
+fn diagnostics_use_unsaved_imports_versions_and_utf16_ranges() {
+    let w = Workspace::new();
+    w.write("lib.ox", "(n: Int) => n");
+    let entry = Url::from_file_path(w.0.join("entry.ox")).unwrap();
+    let lib = Url::from_file_path(w.0.join("lib.ox")).unwrap();
+    let initial = r#"let emoji = "🦊"; in (import ./lib.ox)(false)"#;
+    let doc = json!({"uri":lib.as_str(),"version":2});
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&entry, initial),
+        open(&lib, "(n: Int) => n"),
+        json!({"method":"textDocument/didChange","params":{"textDocument":doc,"contentChanges":[{"text":"(n: Bool) => n"}]}}),
+        json!({"method":"textDocument/didClose","params":{"textDocument":doc}}),
+    ];
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    let updates: Vec<_> = frames
+        .iter()
+        .filter(|m| m["params"]["uri"] == entry.as_str())
+        .map(|m| &m["params"]["diagnostics"])
+        .collect();
+    assert_eq!(updates.len(), 4);
+    let error = &updates[0][0];
+    assert_eq!(
+        error["range"]["start"]["character"],
+        initial
+            .split_once("false")
+            .unwrap()
+            .0
+            .encode_utf16()
+            .count()
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected Int, found Bool")
+    );
+    assert_eq!(*updates[2], json!([]));
+    assert_eq!(updates[3], updates[0]);
+}
