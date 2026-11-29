@@ -61,6 +61,7 @@ pub struct Artifact {
 pub struct Project<'a> {
     buffers: &'a Buffers,
     pub files: BTreeMap<PathBuf, Artifact>,
+    pub helpers: Vec<Artifact>,
     active: BTreeSet<PathBuf>,
 }
 
@@ -69,6 +70,7 @@ impl<'a> Project<'a> {
         Self {
             buffers,
             files: BTreeMap::new(),
+            helpers: Vec::new(),
             active: BTreeSet::new(),
         }
     }
@@ -165,7 +167,14 @@ impl<'a> Project<'a> {
             };
             Ok(Value::new(ty, format!("(import {})", nix_path(dir, &dest))))
         };
-        let v = Checker::run(&file, source, path, dir, report_type, &mut import)?;
+        let (v, helper) = Checker::run(&file, source, path, output, report_type, &mut import)?;
+        if let Some(code) = helper {
+            self.helpers.push(Artifact {
+                ty: Type::Dyn,
+                output: output.with_extension("ox-outputs.nix"),
+                code: format!("{HEADER}{code}\n"),
+            });
+        }
         if path.file_name().is_some_and(|s| s == "flake.ox") {
             let valid = matches!((&file.body.form,&v.ty),(Form::Record(record),Type::Record(attrs)) if record.constructor.is_none() && matches!(attrs.get("outputs"),Some(Type::Function(..))));
             if !valid {

@@ -340,3 +340,167 @@ fn published_examples_interoperate_in_all_three_directions_offline() {
     }"#);
     assert_eq!(eval_flake("path:.#lib.ports"), json!([2022]));
 }
+
+#[test]
+fn pattern_defaults_whole_argument_and_reflection_match_nix() {
+    let w = Workspace::new();
+    w.write("module.ox", r#"let x = 5; in (args@{ ox_x, oxBody, oxArgs, builtins, y: Int ? z + x, z: Int ? 2, ... }) =>
+        { value = y; args = args; }"#);
+    ok(w.cli(&["compile", "module.ox"]));
+    assert_eq!(
+        w.eval("builtins.functionArgs (import ./module.nix)"),
+        json!({
+            "ox_x":false, "oxBody":false, "oxArgs":false, "builtins":false, "y":true, "z":true
+        })
+    );
+    let apply = "let f=import ./module.nix; a={ox_x=100; oxBody=0; oxArgs=0; builtins=null; extra=true;}; in ";
+    assert_eq!(
+        w.eval(&format!(
+            "{apply} [(f a).value (f (a // {{z=10;}})).value ((f a).args == a)]"
+        )),
+        json!([7, 15, true])
+    );
+    assert_eq!(
+        w.eval(&format!("{apply} (f (a // {{y=true;}})).args.y")),
+        json!(true)
+    );
+    fails(
+        w.nix(&format!("{apply} (f (a // {{y=true;}})).value")),
+        "expected Int",
+    );
+    fails(w.nix("import ./module.nix {}"), "required argument");
+}
+
+#[test]
+fn pattern_contract_survives_ox_import_and_partial_application() {
+    let w = Workspace::new();
+    w.write("add.ox", "(n: Int, { x: Int, y: Int ? n }) => x + y");
+    w.write("entry.ox", "let f = (import ./add.ox)(40); in f({ x=2; })");
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(w.eval("import ./entry.nix"), json!(42));
+    for arg in [
+        "{}",
+        "{ x=true; }",
+        "{ x=2; y=false; }",
+        "{ x=2; extra=0; }",
+        "1",
+    ] {
+        w.write("entry.ox", &format!("(import ./add.ox)(40,{arg})"));
+        fails(w.cli(&["check", "entry.ox"]), "expected {");
+    }
+    fails(
+        w.nix("(import ./add.nix) 3 { x=1; extra=null; }"),
+        "unexpected argument",
+    );
+    for (src, err) in [
+        ("(a@{ a }) => a", "duplicate parameter"),
+        ("({ x, x }) => x", "duplicate parameter"),
+        ("({ x }, x) => x", "duplicate parameter"),
+        ("({ x: Int ? false }) => x", "expected Int"),
+        ("({ with }) => 0", "reserved Nix"),
+        ("({ ..., x }) => x", "expected '}'"),
+    ] {
+        w.write("bad.ox", src);
+        fails(w.cli(&["check", "bad.ox"]), err);
+    }
+}
+
+#[test]
+fn search_paths_use_nix_lookup_scope_and_keep_ambient_resolution_lazy() {
+    let w = Workspace::new();
+    w.write("dependency/default.nix", "{ value = 42; }");
+    w.write(
+        "entry.ox",
+        r#"{ imported=(import <fixture>).value; unused=<missing/path>; }"#,
+    );
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(
+        ok(run(
+            &w.0,
+            "nix-instantiate",
+            &[
+                "-I",
+                "fixture=./dependency",
+                "--eval",
+                "--expr",
+                "(import ./entry.nix).imported"
+            ]
+        ))
+        .trim(),
+        "42"
+    );
+    w.write(
+        "entry.ox",
+        r#"let
+      answer = <kiln/amethyst>;
+      __findFile = (scope: Int, key: String) => { n=scope; name=key; };
+      __nixPath = 42;
+      module = ({ __findFile, ... }) => <other>;
+    in { result=answer; injected=module({ __findFile=(ignored,key)=>key; }); }"#,
+    );
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(
+        w.eval("import ./entry.nix"),
+        json!({"result":{"n":42,"name":"kiln/amethyst"},"injected":"other"})
+    );
+    for src in [
+        "<a//b>",
+        "<a/>",
+        "</escape>",
+        "<>",
+        "<has space>",
+        "<unfinished",
+        "<a${b}>",
+    ] {
+        w.write("bad.ox", src);
+        assert!(!w.cli(&["check", "bad.ox"]).status.success(), "{src}");
+    }
+}
+
+#[test]
+fn patterns_and_search_paths_round_trip_through_the_formatter() {
+    let w = Workspace::new();
+    let short = "({__findFile,...})=>[<kiln/amethyst>]";
+    assert_eq!(
+        ok(w.stdin(&["fmt", "-"], short.as_bytes())),
+        "({ __findFile, ... }) => [<kiln/amethyst>]\n"
+    );
+    let src =
+        "({firstArgument:List\n<List<Int>>, # typed\nsecondArgument?firstArgument,...}@args)=>args";
+    let args = ["fmt", "--max-width", "32", "-"];
+    let formatted = ok(w.stdin(&args, src.as_bytes()));
+    assert!(formatted.lines().all(|l| l.len() <= 32), "{formatted}");
+    assert!(formatted.contains("\n  secondArgument"), "{formatted}");
+    assert_eq!(ok(w.stdin(&args, formatted.as_bytes())), formatted);
+    w.write("formatted.ox", &formatted);
+    ok(w.cli(&["compile", "formatted.ox"]));
+}
+
+#[test]
+fn flake_outputs_remain_reflectable_when_an_input_shadows_nix_builtins() {
+    let w = Workspace::new();
+    fs::create_dir(w.0.join("out")).unwrap();
+    w.write(
+        "flake.ox",
+        "{ outputs=({ self, builtins, ... }) => { value=(builtins.value as Int) + 1; }; }",
+    );
+    ok(w.cli(&["compile", "-o", "out/flake.nix", "flake.ox"]));
+    let f = "(import ./out/flake.nix).outputs";
+    assert_eq!(
+        w.eval(&format!("builtins.functionArgs {f}")),
+        json!({"self":false,"builtins":false})
+    );
+    assert_eq!(
+        w.eval(&format!("({f} {{self={{}}; builtins.value=41;}}).value")),
+        json!(42)
+    );
+    ok(w.cli(&["compile", "--check", "-o", "out/flake.nix", "flake.ox"]));
+    w.write(
+        "out/flake.ox-outputs.nix",
+        "# Generated by nix-oxide. Edit the .ox source.\n0\n",
+    );
+    fails(
+        w.cli(&["compile", "--check", "-o", "out/flake.nix", "flake.ox"]),
+        "stale or missing",
+    );
+}

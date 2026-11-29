@@ -31,6 +31,11 @@ pub enum Type {
     Dyn,
     List(Box<Type>),
     Record(BTreeMap<String, Type>),
+    Pattern {
+        fields: BTreeMap<String, Type>,
+        optional: std::collections::BTreeSet<String>,
+        open: bool,
+    },
     Function(Box<Type>, Box<Type>),
 }
 impl fmt::Display for Type {
@@ -39,6 +44,23 @@ impl fmt::Display for Type {
             Self::Receiver => f.write_str("Self"),
             Self::List(t) => write!(f, "List<{t}>"),
             Self::Function(a, b) => write!(f, "({a}) -> {b}"),
+            Self::Pattern {
+                fields,
+                optional,
+                open,
+            } => {
+                let mut items: Vec<_> = fields
+                    .iter()
+                    .map(|(name, ty)| {
+                        let suffix = if optional.contains(name) { "?" } else { "" };
+                        format!("{name}{suffix}: {ty}")
+                    })
+                    .collect();
+                if *open {
+                    items.push("...".into());
+                }
+                write!(f, "{{ {} }}", items.join(", "))
+            }
             Self::Record(fields) => {
                 let fields: Vec<_> = fields.iter().map(|(k, v)| format!("{k}: {v}")).collect();
                 write!(f, "{{ {} }}", fields.join(", "))
@@ -67,6 +89,19 @@ pub enum TypeForm {
 pub struct Parameter {
     pub key: AttributeKey,
     pub annotation: Option<Annotation>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pattern {
+    pub alias: Option<AttributeKey>,
+    pub fields: Vec<(Parameter, Option<Expr>)>,
+    pub open: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum LambdaParam {
+    Name(Parameter),
+    Pattern(Pattern),
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +165,9 @@ pub enum Form {
     Record(Record),
     Method(Box<Expr>, AttributeKey, MethodAccess),
     Let(Vec<(String, Expr)>, Box<Expr>),
-    Lambda(String, Option<Annotation>, Box<Expr>),
+    Lambda(LambdaParam, Box<Expr>),
+    Lookup(String),
+    ImportLookup(Box<Expr>),
     Call(Box<Expr>, Box<Expr>),
     Select(Box<Expr>, AttributeKey),
     Cast(Box<Expr>, Annotation),

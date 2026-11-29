@@ -52,6 +52,7 @@ pub fn nix_path(dir: &Path, target: &Path) -> String {
 type Aliases = BTreeMap<String, Annotation>;
 pub(super) type Types = BTreeMap<String, Type>;
 mod interfaces;
+mod patterns;
 use interfaces::{Defaults, interface_annotation, merge_shapes};
 
 fn resolve(
@@ -120,6 +121,42 @@ fn compatible(expected: &Type, actual: &Type, check_receivers: bool) -> bool {
     let fits = |e: &Type, a: &Type| compatible(e, a, check_receivers);
     match (expected, actual) {
         (Type::Dyn | Type::Receiver, _) | (_, Type::Dyn | Type::Receiver) => true,
+        (
+            Type::Pattern {
+                fields,
+                optional,
+                open,
+            },
+            Type::Record(actual),
+        ) => patterns::accepts_fields(
+            fields,
+            optional,
+            *open,
+            actual,
+            &BTreeSet::new(),
+            false,
+            fits,
+        ),
+        (
+            Type::Pattern {
+                fields,
+                optional,
+                open,
+            },
+            Type::Pattern {
+                fields: actual,
+                optional: defaults,
+                open: extra,
+            },
+        ) => patterns::accepts_fields(fields, optional, *open, actual, defaults, *extra, fits),
+        (
+            Type::Record(required),
+            Type::Pattern {
+                fields, optional, ..
+            },
+        ) => required
+            .iter()
+            .all(|(k, t)| !optional.contains(k) && fields.get(k).is_some_and(|v| fits(t, v))),
         (Type::Record(required), Type::Record(fields)) => required.iter().all(|(name, ty)| {
             let Some(field) = fields.get(name) else {
                 return false;
@@ -157,6 +194,18 @@ fn expect(ty: &Type, v: &Value, span: &Span) -> Result<()> {
     }
 }
 
+fn call_result(fun: &Type, arg: &Type, fun_span: &Span, arg_span: &Span) -> Result<Type> {
+    match fun {
+        Type::Function(t, r) if accepts(t, arg) => Ok(r.as_ref().clone()),
+        Type::Function(t, _) => Err(Error::at(
+            arg_span.clone(),
+            format!("expected {t}, found {arg}"),
+        )),
+        Type::Dyn => Ok(Type::Dyn),
+        t => Err(Error::at(fun_span.clone(), format!("cannot call {t}"))),
+    }
+}
+
 fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
     if a == b {
         Ok(a.clone())
@@ -187,6 +236,24 @@ fn guard(value: &str, ty: &Type, label: &str) -> String {
                 guard("item", item, &format!("{label}[]"))
             ),
         ),
+        Type::Pattern {
+            fields, optional, ..
+        } => {
+            // The native function enforces the argument shape. Guard only supplied
+            // optional fields so its defaults still observe their absence.
+            let mut out = "v".to_owned();
+            for (key, ty) in fields {
+                let name = quote(key);
+                let checked = guard(&format!("v.{name}"), ty, &format!("{label}.{key}"));
+                let update = format!("{{ {name} = {checked}; }}");
+                if optional.contains(key) {
+                    out.push_str(&format!(" // (if v ? {name} then {update} else {{}})"));
+                } else {
+                    out.push_str(&format!(" // {update}"));
+                }
+            }
+            ("isAttrs", out)
+        }
         Type::Record(fields) => {
             let mut out = String::from("v // { ");
             for (k, t) in fields {
@@ -227,10 +294,30 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
         Var(n) => {
             names.insert((n, Access::Value));
         }
-        Lambda(n, _, body) => {
+        Lookup(_) => {
+            names.insert(("__findFile", Access::Value));
+            names.insert(("__nixPath", Access::Value));
+        }
+        ImportLookup(value) => free_variables(value, names),
+        Lambda(param, body) => {
             let mut inner = BTreeSet::new();
             free_variables(body, &mut inner);
-            inner.retain(|(name, _)| *name != n);
+            match param {
+                LambdaParam::Name(p) => inner.retain(|(name, _)| *name != p.key.name),
+                LambdaParam::Pattern(pattern) => {
+                    for (_, default) in &pattern.fields {
+                        if let Some(value) = default {
+                            free_variables(value, &mut inner);
+                        }
+                    }
+                    for (p, _) in &pattern.fields {
+                        inner.retain(|(name, _)| *name != p.key.name);
+                    }
+                    if let Some(alias) = &pattern.alias {
+                        inner.retain(|(name, _)| *name != alias.name);
+                    }
+                }
+            }
             names.extend(inner);
         }
         Let(bindings, body) => {
@@ -347,6 +434,9 @@ pub struct Checker<'a> {
     local_defaults: bool,
     default_receivers: BTreeMap<usize, Type>,
     report_type: &'a mut ReportType<'a>,
+    outputs_body: Option<Span>,
+    outputs_helper: Option<String>,
+    output: &'a Path,
 }
 
 impl<'a> Checker<'a> {
@@ -354,10 +444,25 @@ impl<'a> Checker<'a> {
         file: &'a File,
         source: &'a str,
         path: &'a Path,
-        out_dir: &'a Path,
+        output: &'a Path,
         report_type: &'a mut ReportType<'a>,
         import: &'a mut Importer<'a>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<String>)> {
+        let is_flake = path.file_name().is_some_and(|name| name == "flake.ox");
+        let outputs_body = if is_flake && let Form::Record(record) = &file.body.form {
+            record.fields.iter().find_map(|(keys, expr)| {
+                if keys.len() == 1
+                    && keys[0].name == "outputs"
+                    && let Form::Lambda(LambdaParam::Pattern(_), body) = &expr.form
+                {
+                    Some(body.span.clone())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let mut definitions = file.aliases.clone();
         let mut defaults = Defaults::new();
         let mut supersedes = BTreeMap::new();
@@ -375,7 +480,10 @@ impl<'a> Checker<'a> {
             file,
             source,
             path,
-            out_dir,
+            out_dir: output.parent().unwrap(),
+            output,
+            outputs_body,
+            outputs_helper: None,
             import,
             report_type,
             definitions,
@@ -392,10 +500,10 @@ impl<'a> Checker<'a> {
         }
         c.check_defaults()?;
         // Nix requires flake.nix to remain a literal attribute set.
-        c.local_defaults = path.file_name().is_some_and(|name| name == "flake.ox");
+        c.local_defaults = is_flake;
         let mut value = c.expr(&file.body, &Types::new())?;
         value.nix = c.with_defaults(value.nix, &c.referenced_defaults);
-        Ok(value)
+        Ok((value, c.outputs_helper))
     }
     fn annotation(&mut self, a: &Annotation) -> Result<Type> {
         resolve(
@@ -511,11 +619,21 @@ impl<'a> Checker<'a> {
                 let v = self.expr(body, &local)?;
                 (v.ty, format!("{out}in {})", v.nix))
             }
-            Lambda(n, a, body) => {
-                let arg = match a {
+            Lambda(LambdaParam::Pattern(pattern), body) => {
+                self.pattern_lambda(pattern, body, env)?
+            }
+            Lookup(name) => self.lookup(name, env, &e.span)?,
+            ImportLookup(path) => {
+                let value = self.expr(path, env)?;
+                (Type::Dyn, format!("(import {})", value.nix))
+            }
+            Lambda(LambdaParam::Name(p), body) => {
+                let n = &p.key.name;
+                let arg = match &p.annotation {
                     Some(a) => self.annotation(a)?,
                     None => Type::Dyn,
                 };
+                (self.report_type)(&p.key.span, &arg);
                 let mut local = env.clone();
                 local.insert(n.clone(), arg.clone());
                 let v = self.expr(body, &local)?;
@@ -528,14 +646,7 @@ impl<'a> Checker<'a> {
             Call(f, x) => {
                 let fun = self.expr(f, env)?;
                 let arg = self.expr(x, env)?;
-                let ty = match &fun.ty {
-                    Type::Function(t, r) => {
-                        expect(t, &arg, &x.span)?;
-                        r.as_ref().clone()
-                    }
-                    Type::Dyn => Type::Dyn,
-                    t => return Err(Error::at(f.span.clone(), format!("cannot call {t}"))),
-                };
+                let ty = call_result(&fun.ty, &arg.ty, &f.span, &x.span)?;
                 (ty, format!("({} {})", fun.nix, arg.nix))
             }
             Select(base, key) => {

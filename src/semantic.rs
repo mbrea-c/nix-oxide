@@ -1,5 +1,5 @@
 use crate::parser::{self, Kind, NameRole, Token};
-use crate::syntax::{Expr, Form, Method};
+use crate::syntax::{Expr, Form, LambdaParam, Method};
 use std::collections::BTreeMap;
 
 pub const LEGEND: &[&str] = &[
@@ -47,9 +47,26 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
             }
             resolve(body, &local, roles, false);
         }
-        Form::Lambda(param, _, body) => {
+        Form::Lambda(param, body) => {
             let mut local = env.clone();
-            local.insert(param, NameRole::Parameter);
+            match param {
+                LambdaParam::Name(p) => {
+                    local.insert(&p.key.name, NameRole::Parameter);
+                }
+                LambdaParam::Pattern(p) => {
+                    if let Some(alias) = &p.alias {
+                        local.insert(&alias.name, NameRole::Parameter);
+                    }
+                    for (param, _) in &p.fields {
+                        local.insert(&param.key.name, NameRole::Parameter);
+                    }
+                    for (_, default) in &p.fields {
+                        if let Some(value) = default {
+                            resolve(value, &local, roles, false);
+                        }
+                    }
+                }
+            }
             resolve(body, &local, roles, false);
         }
         Form::Call(f, arg) => {
@@ -85,12 +102,13 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
             resolve(a, env, roles, false);
             resolve(b, env, roles, false);
         }
-        Form::Cast(value, _) => resolve(value, env, roles, false),
+        Form::ImportLookup(value) | Form::Cast(value, _) => resolve(value, env, roles, false),
         Form::Unit
         | Form::Int(_)
         | Form::String(_)
         | Form::Bool(_)
         | Form::Path(_)
+        | Form::Lookup(_)
         | Form::Import(_) => {}
     }
 }
@@ -113,6 +131,7 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             NameRole::Property => "property",
             NameRole::Variable => "variable",
             NameRole::Function => "function",
+            NameRole::PatternDelimiter => return None,
             NameRole::MethodOperator => "operator",
             NameRole::Keyword => "keyword",
             NameRole::Type => "type",
@@ -127,10 +146,12 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             "type"
         }
         Kind::Word => "variable",
-        Kind::String | Kind::Path => "string",
+        Kind::String | Kind::Path | Kind::Lookup => "string",
         Kind::Number => "number",
         Kind::Comment => "comment",
-        Kind::Symbol if matches!(t.text, "=" | "=>" | "+" | "&" | "::") => "operator",
+        Kind::Symbol if matches!(t.text, "=" | "=>" | "+" | "&" | "::" | "@" | "?" | "...") => {
+            "operator"
+        }
         _ => return None,
     })
 }
@@ -139,12 +160,13 @@ pub fn full(source: &str) -> Vec<usize> {
     let mut tokens = Vec::new();
     let mut locations = Vec::new();
     let mut offset = 0;
+    let mut after_list = false;
     // Oxide strings are single-line. Restart at each line so an unfinished
     // string can't hide the rest of a file, and exclude CRLF from token lengths.
     for (line, raw) in source.split_inclusive('\n').enumerate() {
         let text = raw.trim_end_matches(['\r', '\n']);
         let (mut end, mut column) = (0, 0);
-        for item in parser::scan(text) {
+        for item in parser::scan(text, &mut after_list) {
             let mut t = match item {
                 Ok(t) if t.kind == Kind::Eof => break,
                 Ok(t) => t,

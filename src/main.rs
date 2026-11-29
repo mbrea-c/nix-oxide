@@ -159,7 +159,7 @@ fn compile(file: &Path, dest: Option<&Path>, verify: bool) -> CliResult<()> {
     project.load(&path, &output).map_err(|d| d.render())?;
     let mut targets = BTreeSet::new();
     let mut changed = Vec::new();
-    for f in project.files.values() {
+    for f in project.files.values().chain(&project.helpers) {
         if !targets.insert(&f.output) {
             return Err(format!("conflicting output {}", f.output.display()));
         }

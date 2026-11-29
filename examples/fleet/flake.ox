@@ -8,9 +8,9 @@ interface Host {
   description = "Laptop configuration";
   inputs.inventory.url = "path:./inventory";
   inputs.policy.url = "path:./policy";
-  outputs = (inputs) => let
-    laptop = inputs.inventory.lib.laptop as Host;
+  outputs = ({ inventory, policy, ... }) => let
+    laptop = inventory.lib.laptop as Host;
   in {
-    nixosModules.default = inputs.policy.lib.ssh(laptop);
+    nixosModules.default = policy.lib.ssh(laptop);
   };
 }

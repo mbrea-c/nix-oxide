@@ -7,6 +7,7 @@ pub enum Kind {
     Number,
     String,
     Path,
+    Lookup,
     Symbol,
     Comment,
     Eof,
@@ -20,11 +21,11 @@ pub struct Token<'a> {
 }
 
 pub fn lex(source: &str) -> Result<Vec<Token<'_>>> {
-    scan(source).collect()
+    scan(source, &mut false).collect()
 }
 
 // Failed tokens consume their span so editor clients can continue past a typo.
-pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
+pub fn scan<'a>(source: &'a str, after_list: &mut bool) -> impl Iterator<Item = Result<Token<'a>>> {
     let bytes = source.as_bytes();
     let mut pos = 0;
     std::iter::from_fn(move || {
@@ -40,6 +41,19 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                     pos += 1
                 }
                 Kind::Comment
+            } else if c == b'<'
+                && !*after_list
+                && let Some(end) = remaining[1..]
+                    .bytes()
+                    .position(|b| !(b.is_ascii_alphanumeric() || b"._/-+".contains(&b)))
+                && bytes.get(pos + end) == Some(&b'>')
+            {
+                let path = &source[pos..pos + end];
+                pos += end + 1;
+                if path.split('/').any(str::is_empty) {
+                    return Some(Err(Error::at(start..pos, "empty search path component")));
+                }
+                Kind::Lookup
             } else if remaining.starts_with("./") || remaining.starts_with("../") {
                 while pos < bytes.len()
                     && (bytes[pos].is_ascii_alphanumeric() || b"._/-+".contains(&bytes[pos]))
@@ -82,15 +96,21 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                     return Some(Err(Error::at(start..pos, "unterminated string")));
                 }
                 Kind::String
+            } else if remaining.starts_with("...") {
+                pos += 2;
+                Kind::Symbol
             } else if remaining.starts_with("=>") || remaining.starts_with("::") {
                 pos += 1;
                 Kind::Symbol
-            } else if b"{}()[]=.:,;<>+&".contains(&c) {
+            } else if b"{}()[]=.:,;<>+&?@".contains(&c) {
                 Kind::Symbol
             } else {
                 pos = start + remaining.chars().next().unwrap().len_utf8();
                 return Some(Err(Error::at(start..pos, "unexpected character")));
             };
+            if kind != Kind::Comment {
+                *after_list = &source[start..pos] == "List";
+            }
             return Some(Ok(Token {
                 kind,
                 text: &source[start..pos],
@@ -127,6 +147,7 @@ pub enum NameRole {
     Parameter,
     Variable,
     Function,
+    PatternDelimiter,
     MethodOperator,
     Keyword,
 }
@@ -521,6 +542,89 @@ impl<'a> Parser<'a, '_> {
             methods,
         }))
     }
+    fn lambda_param(&mut self, names: &mut BTreeSet<String>) -> Result<LambdaParam> {
+        let mut alias = None;
+        if self.cur().text != "{" {
+            let key = self.param_key(names)?;
+            if !self.take("@") {
+                return Ok(LambdaParam::Name(Parameter {
+                    key,
+                    annotation: self.param_annotation()?,
+                }));
+            }
+            alias = Some(key);
+        }
+        let offset = self.cur().span.start;
+        (self.mark)(offset, NameRole::PatternDelimiter);
+        self.expect("{")?;
+        let mut fields = Vec::new();
+        let mut open = false;
+        while self.cur().text != "}" {
+            if self.take("...") {
+                open = true;
+                self.take(",");
+                break;
+            }
+            let key = self.param_key(names)?;
+            if matches!(
+                key.name.as_str(),
+                "assert" | "with" | "rec" | "inherit" | "or"
+            ) {
+                return Err(Error::at(
+                    key.span,
+                    "reserved Nix identifier in argument pattern",
+                ));
+            }
+            let annotation = self.param_annotation()?;
+            let default = if self.take("?") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            fields.push((Parameter { key, annotation }, default));
+            if !self.take(",") {
+                break;
+            }
+        }
+        let offset = self.cur().span.start;
+        (self.mark)(offset, NameRole::PatternDelimiter);
+        self.expect("}")?;
+        if self.take("@") {
+            if alias.is_some() {
+                return Err(self.error("pattern already has an alias"));
+            }
+            alias = Some(self.param_key(names)?);
+        }
+        Ok(LambdaParam::Pattern(Pattern {
+            fields,
+            open,
+            alias,
+        }))
+    }
+    fn param_annotation(&mut self) -> Result<Option<Annotation>> {
+        if self.take(":") {
+            Ok(Some(self.annotation(TypeContext::Annotation)?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn param_key(&mut self, names: &mut BTreeSet<String>) -> Result<AttributeKey> {
+        let key = self.named_key(NameRole::Parameter)?;
+        if !names.insert(key.name.clone()) {
+            return Err(Error::at(
+                key.span,
+                format!("duplicate parameter {}", key.name),
+            ));
+        }
+        Ok(key)
+    }
+    fn lookup(&mut self) -> Expr {
+        let token = self.bump();
+        Expr {
+            span: token.span,
+            form: Form::Lookup(token.text[1..token.text.len() - 1].to_owned()),
+        }
+    }
     fn atom(&mut self) -> Result<Expr> {
         let start = self.cur().span.start;
         let form = if self.take("(") {
@@ -528,17 +632,8 @@ impl<'a> Parser<'a, '_> {
                 let mut params = Vec::new();
                 let mut names = BTreeSet::new();
                 loop {
-                    let span = self.cur().span.clone();
-                    let param = self.name(NameRole::Parameter)?;
-                    if !names.insert(param.clone()) {
-                        return Err(Error::at(span, format!("duplicate parameter {param}")));
-                    }
-                    let ty = if self.take(":") {
-                        Some(self.annotation(TypeContext::Annotation)?)
-                    } else {
-                        None
-                    };
-                    params.push((span.start, param, ty));
+                    let start = self.cur().span.start;
+                    params.push((start, self.lambda_param(&mut names)?));
                     if !self.take(",") || self.cur().text == ")" {
                         break;
                     }
@@ -546,10 +641,10 @@ impl<'a> Parser<'a, '_> {
                 self.expect(")")?;
                 self.expect("=>")?;
                 let mut body = self.expr()?;
-                for (param_start, param, ty) in params.into_iter().rev() {
+                for (param_start, param) in params.into_iter().rev() {
                     body = Expr {
                         span: param_start..body.span.end,
-                        form: Form::Lambda(param, ty, Box::new(body)),
+                        form: Form::Lambda(param, Box::new(body)),
                     };
                 }
                 body.form
@@ -595,10 +690,11 @@ impl<'a> Parser<'a, '_> {
             self.expect("else")?;
             Form::If(Box::new(cond), Box::new(yes), Box::new(self.expr()?))
         } else if self.take("import") {
-            if self.cur().kind != Kind::Path {
-                return Err(self.error("expected a relative import path"));
+            match self.cur().kind {
+                Kind::Path => Form::Import(self.bump().text.into()),
+                Kind::Lookup => Form::ImportLookup(Box::new(self.lookup())),
+                _ => return Err(self.error("expected a relative import path or <search/path>")),
             }
-            Form::Import(self.bump().text.into())
         } else if self.take("true") {
             Form::Bool(true)
         } else if self.take("false") {
@@ -614,6 +710,7 @@ impl<'a> Parser<'a, '_> {
                     )
                 }
                 Kind::String => Form::String(decode(&self.bump())?),
+                Kind::Lookup => self.lookup().form,
                 Kind::Path => Form::Path(self.bump().text.into()),
                 Kind::Word if self.tokens.get(self.i + 1).is_some_and(|t| t.text == "{") => {
                     let key = self.named_key(NameRole::Type)?;

@@ -347,3 +347,33 @@ fn interface_selectors_share_parsing_hover_and_semantic_tokens() {
             .ends_with("-> (Int) -> Int")
     );
 }
+
+#[test]
+fn named_parameters_and_lookups_are_highlighted_in_unsaved_buffers() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("module.ox")).unwrap();
+    let doc = json!({"uri":uri.as_str()});
+    let source = "({ xs: List\n<Int>, __findFile, ... }) => { xs=xs; aspect=<kiln/amethyst>; }";
+    let mut req = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, source),
+        json!({"id":1,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":doc,"position":{"line":0,"character":3}}}),
+    ];
+    req.extend(shutdown());
+    let frames = session(&w, req);
+    let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"];
+    let tokens = highlights(source, response(&frames, 1), legend);
+    for (word, kind) in [
+        ("xs", "parameter"),
+        ("Int", "type"),
+        ("<kiln/amethyst>", "string"),
+    ] {
+        assert!(tokens.contains(&(word.into(), kind.into())), "{tokens:?}");
+    }
+    assert_eq!(
+        response(&frames, 2)["result"]["contents"]["value"],
+        "List<Int>"
+    );
+}

@@ -95,6 +95,26 @@ interface Options {
   `Dyn`. Names in a `let … in …` group share a scope and can be referenced
   before their definition. This version diagnoses cycles in bindings, aliases,
   and Oxide imports.
+- **Named arguments.** `({ lib, port: Int ? 22, ... }) => body` accepts a
+  single attribute set. Fields are required unless they have a `?` default.
+  Omit `...` to reject extra fields. Defaults are lazy and can refer to other
+  parameters. Use `(args@{ port ? 22, ... }) => body` to also bind the set
+  supplied by the caller. Nix's `builtins.functionArgs` sees the field names
+  and which have defaults, so module systems and `callPackage` can supply them.
+  If an `outputs` pattern would shadow a name the compiler needs, such as
+  `builtins`, Ox emits a sibling `flake.ox-outputs.nix`. Publish it with the flake.
+- **Search paths.** `<nixpkgs/lib>` resolves when Nix evaluates the result.
+  `import <nixpkgs>` imports the resolved Nix expression and has type `Dyn`.
+  The standard resolver uses Nix's search path (for example, `-I`).
+  A lexical `__findFile` takes precedence and can return any Ox value. A Den
+  module can therefore use its injected resolver directly:
+
+  ```text
+  ({ __findFile, ... }) => {
+    kiln.gaming.includes = [<kiln/amethyst>];
+  }
+  ```
+
 - **Local imports.** An `import ./ssh.ox` carries its inferred type into the
   importing file. An `import ./settings.nix` has type `Dyn`. Use an expression
   such as `settings.port as Int` to check a dynamic value. The compiler rejects

@@ -5,10 +5,13 @@ use unicode_width::UnicodeWidthStr;
 
 pub fn format(source: &str, max_width: usize) -> Result<String> {
     let tokens = lex(source)?;
+    let mut patterns = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
     let file = parse_tokens(tokens.clone(), &mut |offset, role| {
-        if role == NameRole::MethodOperator {
+        if role == NameRole::PatternDelimiter {
+            patterns.insert(offset);
+        } else if role == NameRole::MethodOperator {
             selectors.insert(offset);
         } else if matches!(role, NameRole::Property | NameRole::Function) {
             names.insert(offset);
@@ -22,7 +25,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut prev = "";
     let mut prev_kind = Kind::Eof;
     let mut end = 0;
-    let lists = comma_groups(&tokens);
+    let lists = comma_groups(&tokens, &patterns);
     let mut groups = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         if t.kind == Kind::Eof {
@@ -58,8 +61,10 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             && !after_selector
             && prev != "."
             && !matches!(next, "=" | "." | ":");
-        let closes_group = matches!(s, ")" | "]") && groups.last() == Some(&true);
-        let closes = s == "}" || closes_group || (s == "in" && is_keyword);
+        let pattern_brace = patterns.contains(&t.span.start);
+        let closes_group =
+            (matches!(s, ")" | "]") || (s == "}" && pattern_brace)) && groups.last() == Some(&true);
+        let closes = (s == "}" && !pattern_brace) || closes_group || (s == "in" && is_keyword);
         if closes {
             indent = indent.saturating_sub(1)
         }
@@ -84,12 +89,12 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         out.push_str(s);
         newline = false;
         match s {
-            "{" => {
+            "{" if !pattern_brace => {
                 groups.push(true);
                 indent += 1;
                 newline = true
             }
-            "(" | "[" | "<" => {
+            "(" | "[" | "<" | "{" => {
                 groups.push(vertical);
                 if vertical {
                     indent += 1;
@@ -125,7 +130,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
 // Measure each comma-delimited group once. A comment or a nonempty record
 // forces the enclosing list to span lines. Its direct items then share a
 // single indentation level, including parameters with nested type annotations.
-fn comma_groups(tokens: &[Token<'_>]) -> Vec<Option<usize>> {
+fn comma_groups(tokens: &[Token<'_>], patterns: &BTreeSet<usize>) -> Vec<Option<usize>> {
     let mut sizes = vec![None; tokens.len()];
     let mut stack = Vec::new();
     let mut width = 0usize;
@@ -143,8 +148,8 @@ fn comma_groups(tokens: &[Token<'_>]) -> Vec<Option<usize>> {
                 }
             }
             ")" | "]" | "}" | ">" => {
-                if let Some((open, start, breaks, true)) = stack.pop()
-                    && matches!(t.text, ")" | "]")
+                if let Some((open, start, breaks, comma)) = stack.pop()
+                    && ((comma && matches!(t.text, ")" | "]")) || patterns.contains(&t.span.start))
                 {
                     sizes[open] = Some(if breaks == hard_breaks {
                         width - start
@@ -155,7 +160,10 @@ fn comma_groups(tokens: &[Token<'_>]) -> Vec<Option<usize>> {
             }
             _ => {}
         }
-        if t.kind == Kind::Comment || t.text == ";" || (prev == "{" && t.text != "}") {
+        if t.kind == Kind::Comment
+            || t.text == ";"
+            || (prev == "{" && t.text != "}" && !patterns.contains(&tokens[i - 1].span.start))
+        {
             hard_breaks += 1;
         }
         prev = t.text;
@@ -284,15 +292,17 @@ fn start_line(out: &mut String, indent: usize) {
     }
 }
 fn needs_space(prev: &str, cur: &str) -> bool {
-    if matches!(cur, "." | "::" | "," | ";" | ":" | ")" | "]" | ">" | "<")
-        || matches!(prev, "." | "::" | "(" | "[" | "<")
+    if matches!(
+        cur,
+        "@" | "." | "::" | "," | ";" | ":" | ")" | "]" | ">" | "<"
+    ) || matches!(prev, "@" | "." | "::" | "(" | "[" | "<")
     {
         return false;
     }
     if cur == "(" {
         return matches!(
             prev,
-            "=" | "=>" | "in" | "let" | "then" | "else" | "if" | "," | "+"
+            "=" | "=>" | "in" | "let" | "then" | "else" | "if" | "," | "+" | "?"
         );
     }
     true
