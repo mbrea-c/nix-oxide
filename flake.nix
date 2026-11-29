@@ -26,7 +26,7 @@
               export XDG_CACHE_HOME="$TMPDIR/cache"
               nix-store --init
             '';
-            meta.mainProgram = "nix-oxide";
+            meta.mainProgram = "ox";
           };
         in {
           default = package;

@@ -16,7 +16,7 @@ use std::{fs, io};
 
 /// Typed configuration that compiles to Nix
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "ox", version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

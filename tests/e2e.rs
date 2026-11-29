@@ -14,7 +14,7 @@ fn cli_help_version_and_usage_errors() {
     assert!(compile_help.contains("--check") && compile_help.contains("-o"));
     assert_eq!(
         ok(w.cli(&["-V"])).trim(),
-        concat!("nix-oxide ", env!("CARGO_PKG_VERSION"))
+        concat!("ox ", env!("CARGO_PKG_VERSION"))
     );
 
     for args in [
@@ -176,6 +176,16 @@ fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
 }
 
 #[test]
+fn formatter_separates_top_level_items_by_one_blank_line() {
+    let w = Workspace::new();
+    let source = "type Port=Int;type Host={port:Port}; # host\n\n\n# Configuration\nlet a=1;b=2;in{x=a;y=b;}";
+    let expected = "type Port = Int;\n\ntype Host = {\n  port: Port\n}; # host\n\n# Configuration\nlet\n  a = 1;\n  b = 2;\nin {\n  x = a;\n  y = b;\n}\n";
+    for input in [source, expected] {
+        assert_eq!(ok(w.stdin(&["fmt", "-"], input.as_bytes())), expected);
+    }
+}
+
+#[test]
 fn formatting_is_idempotent_preserves_comments_and_meaning() {
     let w = Workspace::new();
     let src = "type Opt={ n:Int }; # options\nlet f=(x:Opt)=>x.n+1;in{# kept\nanswer=f({n=41;});}";
@@ -230,7 +240,7 @@ fn published_examples_interoperate_in_all_three_directions_offline() {
     ] {
         ok(run(
             &root,
-            env!("CARGO_BIN_EXE_nix-oxide"),
+            env!("CARGO_BIN_EXE_ox"),
             &["compile", "--check", file],
         ));
     }

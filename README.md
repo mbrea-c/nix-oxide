@@ -39,9 +39,9 @@ From the repository root, run these commands with Rust and Cargo installed.
 
 ```sh
 cargo build --locked
-target/debug/nix-oxide check examples/fleet/policy/ssh.ox
-target/debug/nix-oxide compile examples/fleet/policy/flake.ox
-target/debug/nix-oxide compile examples/fleet/flake.ox
+target/debug/ox check examples/fleet/policy/ssh.ox
+target/debug/ox compile examples/fleet/policy/flake.ox
+target/debug/ox compile examples/fleet/flake.ox
 nix --extra-experimental-features 'nix-command flakes' eval --offline --json \
   'path:./examples/fleet#nixosModules.default.services.openssh'
 ```
@@ -57,7 +57,7 @@ For a single-file migration, try the legacy example. It imports settings from a
 hand-written Nix file, checks the port, and adds an offset.
 
 ```sh
-target/debug/nix-oxide compile examples/legacy/service.ox
+target/debug/ox compile examples/legacy/service.ox
 nix-instantiate --eval --strict --json examples/legacy/service.nix
 ```
 
@@ -101,18 +101,18 @@ type Options = {
 
 ## Commands
 
-Install the binary on your path with `cargo install --locked --path .`.
+Install `ox` on your path with `cargo install --locked --path .`.
 
-| Command                                | Behavior                                                                                        |
-| -------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `nix-oxide check [file.ox]`            | Check the local import graph and print the inferred type.                                       |
-| `nix-oxide compile [file.ox]`          | Emit a sibling `.nix` file for the entry point and each imported Oxide source.                  |
-| `nix-oxide compile file.ox -o out.nix` | Choose the entry point’s output path. References in that file are relative to its new location. |
-| `nix-oxide compile --check [file.ox]`  | Exit unsuccessfully if any generated file is missing or stale.                                  |
-| `nix-oxide fmt file.ox …`              | Format one or more sources in place, preserving comments.                                       |
-| `nix-oxide fmt --check file.ox …`      | Report files that need formatting.                                                              |
-| `nix-oxide fmt -`                      | Read source on stdin and print formatted source on stdout.                                      |
-| `nix-oxide lsp`                        | Run the language server over stdio.                                                             |
+| Command                         | Behavior                                                                                        |
+| ------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `ox check [file.ox]`            | Check the local import graph and print the inferred type.                                       |
+| `ox compile [file.ox]`          | Emit a sibling `.nix` file for the entry point and each imported Oxide source.                  |
+| `ox compile file.ox -o out.nix` | Choose the entry point’s output path. References in that file are relative to its new location. |
+| `ox compile --check [file.ox]`  | Exit unsuccessfully if any generated file is missing or stale.                                  |
+| `ox fmt file.ox …`              | Format one or more sources in place, preserving comments.                                       |
+| `ox fmt --check file.ox …`      | Report files that need formatting.                                                              |
+| `ox fmt -`                      | Read source on stdin and print formatted source on stdout.                                      |
+| `ox lsp`                        | Run the language server over stdio.                                                             |
 
 The default entry point is `./flake.ox`. It contains an attribute set with an
 `outputs` function. Publish the generated `flake.nix` and its generated imports
@@ -125,7 +125,7 @@ file imports.
 ## Editor support
 
 Associate `*.ox` with the language ID `nix-oxide` and configure a stdio language
-server with the command `["nix-oxide", "lsp"]`. The server provides semantic
+server with the command `["ox", "lsp"]`. The server provides semantic
 highlighting, publishes parse and type diagnostics, shows inferred expression
 types on hover, and supports document formatting. It checks unsaved buffers,
 including imports open in the same editor. The CLI and LSP use the same
@@ -137,7 +137,7 @@ the binary.
 ```lua
 vim.filetype.add({ extension = { ox = "nix-oxide" } })
 vim.lsp.config("nix_oxide", {
-  cmd = { "nix-oxide", "lsp" },
+  cmd = { "ox", "lsp" },
   filetypes = { "nix-oxide" },
 })
 vim.lsp.enable("nix_oxide")

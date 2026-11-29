@@ -56,12 +56,10 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
             resolve(f, env, roles, true);
             resolve(arg, env, roles, false);
         }
-        Form::Select(base, _) => {
+        Form::Select(base, key) => {
             resolve(base, env, roles, false);
-            if callee
-                && let Some((_, role)) = roles.range_mut(base.span.end..expr.span.end).next_back()
-            {
-                *role = NameRole::Function;
+            if callee {
+                roles.insert(key.span.start, NameRole::Function);
             }
         }
         Form::List(items) => {

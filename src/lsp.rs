@@ -87,17 +87,9 @@ impl Documents {
     fn hover(&self, path: &Path, p: &Value) -> Option<Value> {
         let source = self.text.get(path)?;
         let offset = byte_offset(source, p)?;
-        let mut project = Project::new(&self.text);
-        project.load(path, &path.with_extension("nix")).ok()?;
-        let (span, ty) = project
-            .files
-            .get(path)?
-            .hovers
-            .iter()
-            .filter(|(s, _)| s.contains(&offset))
-            .min_by_key(|(s, _)| s.len())?;
+        let (span, ty) = Project::type_at(&self.text, path, offset)?;
         Some(
-            json!({"contents":{"kind":"plaintext","value":ty.to_string()},"range":range(source,span)}),
+            json!({"contents":{"kind":"plaintext","value":ty.to_string()},"range":range(source,&span)}),
         )
     }
 }

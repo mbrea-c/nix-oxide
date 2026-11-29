@@ -132,6 +132,73 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
 }
 
 #[test]
+fn hover_targets_the_attribute_name_and_its_inferred_type() {
+    let w = Workspace::new();
+    let flake = Url::from_file_path(w.0.join("flake.ox")).unwrap();
+    let fleet = include_str!("../../examples/fleet/flake.ox");
+    let module = Url::from_file_path(w.0.join("module.ox")).unwrap();
+    let quoted = r#"let cfg = { "🦊"."a\u002eb" = 42; }; in cfg."🦊"."a.b""#;
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&flake, fleet),
+        open(&module, quoted),
+    ];
+    // Each needle starts at the key being requested. The expected range covers
+    // the literal source spelling, including quotes and escapes.
+    let cases = [
+        (&flake, fleet, "description =", "description", "String"),
+        (
+            &flake,
+            fleet,
+            "inputs.inventory.url =",
+            "inputs",
+            "{ inventory: { url: String }, policy: { url: String } }",
+        ),
+        (
+            &flake,
+            fleet,
+            "inputs.policy.url =",
+            "inputs",
+            "{ inventory: { url: String }, policy: { url: String } }",
+        ),
+        (
+            &flake,
+            fleet,
+            "inventory.url =",
+            "inventory",
+            "{ url: String }",
+        ),
+        (&flake, fleet, "url = \"path:./inventory\"", "url", "String"),
+        (&flake, fleet, "ssh(laptop)", "ssh", "Dyn"),
+        (&module, quoted, r#""a\u002eb" ="#, r#""a\u002eb""#, "Int"),
+        (&module, quoted, r#""a.b""#, r#""a.b""#, "Int"),
+    ];
+    let mut expected = Vec::new();
+    for (uri, source, needle, key, ty) in cases {
+        let before = &source[..source.find(needle).unwrap()];
+        let line = before.bytes().filter(|b| *b == b'\n').count();
+        let start = before.rsplit('\n').next().unwrap().encode_utf16().count();
+        let end = start + key.encode_utf16().count();
+        let id = expected.len() as i64 + 1;
+        requests.push(json!({"id":id,"method":"textDocument/hover","params":{
+            "textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":end-1}
+        }}));
+        expected.push((id, json!({"contents":{"kind":"plaintext","value":ty},
+            "range":{"start":{"line":line,"character":start},"end":{"line":line,"character":end}}
+        })));
+    }
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    for (id, result) in expected {
+        assert_eq!(
+            response(&frames, id)["result"],
+            result,
+            "hover request {id}"
+        );
+    }
+}
+
+#[test]
 fn stdio_advertises_features_and_formats_the_unsaved_buffer() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("example 💡.ox")).unwrap();

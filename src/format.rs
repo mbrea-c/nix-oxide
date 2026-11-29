@@ -2,11 +2,12 @@ use crate::parser::{Kind, lex, parse};
 use crate::syntax::Result;
 
 pub fn format(source: &str) -> Result<String> {
-    parse(source)?;
+    let body_start = parse(source)?.body.span.start;
     let tokens = lex(source)?;
     let mut out = String::new();
     let mut indent = 0usize;
     let mut newline = false;
+    let mut between_items = false;
     let mut prev = "";
     let mut prev_kind = Kind::Eof;
     let mut end = 0;
@@ -16,9 +17,14 @@ pub fn format(source: &str) -> Result<String> {
             break;
         }
         let s = t.text;
+        let inline_comment =
+            t.kind == Kind::Comment && !out.is_empty() && !source[end..t.span.start].contains('\n');
+        if between_items && !inline_comment {
+            out.push('\n');
+            between_items = false;
+        }
         if t.kind == Kind::Comment {
-            let inline = !out.is_empty() && !source[end..t.span.start].contains('\n');
-            if inline {
+            if inline_comment {
                 out.push(' ')
             } else {
                 start_line(&mut out, indent)
@@ -66,7 +72,10 @@ pub fn format(source: &str) -> Result<String> {
                 indent += 1;
                 newline = true
             }
-            ";" => newline = true,
+            ";" => {
+                newline = true;
+                between_items = t.span.start < body_start;
+            }
             "," if groups.last() == Some(&"{") => newline = true,
             _ => {}
         }

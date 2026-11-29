@@ -250,6 +250,7 @@ fn binding_order(bindings: &[(String, Expr)]) -> Result<Vec<usize>> {
 }
 
 pub type Importer<'a> = dyn FnMut(&str, &Span) -> Result<Value> + 'a;
+pub type ReportType<'a> = dyn FnMut(&Span, &Type) + 'a;
 pub struct Checker<'a> {
     pub file: &'a File,
     pub source: &'a str,
@@ -257,7 +258,7 @@ pub struct Checker<'a> {
     pub out_dir: &'a Path,
     pub import: &'a mut Importer<'a>,
     aliases: Types,
-    hovers: &'a mut Vec<(Span, Type)>,
+    report_type: &'a mut ReportType<'a>,
 }
 
 impl<'a> Checker<'a> {
@@ -266,7 +267,7 @@ impl<'a> Checker<'a> {
         source: &'a str,
         path: &'a Path,
         out_dir: &'a Path,
-        hovers: &'a mut Vec<(Span, Type)>,
+        report_type: &'a mut ReportType<'a>,
         import: &'a mut Importer<'a>,
     ) -> Result<Value> {
         let mut c = Self {
@@ -275,7 +276,7 @@ impl<'a> Checker<'a> {
             path,
             out_dir,
             import,
-            hovers,
+            report_type,
             aliases: Types::new(),
         };
         for def in file.aliases.values() {
@@ -353,19 +354,35 @@ impl<'a> Checker<'a> {
                     let mut branch = &mut types;
                     for k in &keys[..keys.len() - 1] {
                         let t = branch
-                            .entry(k.clone())
+                            .entry(k.name.clone())
                             .or_insert_with(|| Type::Record(BTreeMap::new()));
                         let Type::Record(b) = t else {
                             unreachable!("parser rejected overlapping fields")
                         };
                         branch = b;
                     }
-                    branch.insert(keys.last().unwrap().clone(), v.ty);
-                    let attr = keys.iter().map(|k| quote(k)).collect::<Vec<_>>().join(".");
+                    branch.insert(keys.last().unwrap().name.clone(), v.ty);
+                    let attr = keys
+                        .iter()
+                        .map(|k| quote(&k.name))
+                        .collect::<Vec<_>>()
+                        .join(".");
                     out.push_str(&format!("{attr} = {}; ", v.nix));
                 }
                 out.push('}');
-                (Type::Record(types), out)
+                let ty = Type::Record(types);
+                // Every occurrence of a dotted prefix denotes the completed subrecord.
+                for (keys, _) in fields {
+                    let mut current = &ty;
+                    for key in keys {
+                        let Type::Record(children) = current else {
+                            unreachable!("validated attribute path")
+                        };
+                        current = &children[&key.name];
+                        (self.report_type)(&key.span, current);
+                    }
+                }
+                (ty, out)
             }
             Let(bindings, body) => {
                 let mut local = env.clone();
@@ -406,7 +423,8 @@ impl<'a> Checker<'a> {
                 };
                 (ty, format!("({} {})", fun.nix, arg.nix))
             }
-            Select(base, k) => {
+            Select(base, key) => {
+                let k = &key.name;
                 let v = self.expr(base, env)?;
                 let ty = match &v.ty {
                     Type::Dyn => Type::Dyn,
@@ -421,6 +439,7 @@ impl<'a> Checker<'a> {
                         ));
                     }
                 };
+                (self.report_type)(&key.span, &ty);
                 (ty, format!("({}).{}", v.nix, quote(k)))
             }
             Cast(x, a) => {
@@ -454,7 +473,7 @@ impl<'a> Checker<'a> {
                 (Type::Int, format!("({} + {})", operands[0], operands[1]))
             }
         };
-        self.hovers.push((e.span.clone(), ty.clone()));
+        (self.report_type)(&e.span, &ty);
         Ok(Value::new(ty, nix))
     }
 }

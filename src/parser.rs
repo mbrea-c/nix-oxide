@@ -197,15 +197,15 @@ impl<'a> Parser<'a, '_> {
         (self.mark)(t.span.start, role);
         Ok(t.text.to_owned())
     }
-    fn key(&mut self) -> Result<String> {
-        let start = self.cur().span.start;
+    fn key(&mut self) -> Result<AttributeKey> {
+        let span = self.cur().span.clone();
         let key = match self.cur().kind {
             Kind::String => decode(&self.bump())?,
             Kind::Word => self.bump().text.into(),
             _ => return Err(self.error("expected an attribute name")),
         };
-        (self.mark)(start, NameRole::Property);
-        Ok(key)
+        (self.mark)(span.start, NameRole::Property);
+        Ok(AttributeKey { name: key, span })
     }
     fn annotation(&mut self) -> Result<Annotation> {
         let start = self.cur().span.start;
@@ -213,7 +213,7 @@ impl<'a> Parser<'a, '_> {
             let mut fields = BTreeMap::new();
             while !self.take("}") {
                 let span = self.cur().span.clone();
-                let k = self.key()?;
+                let k = self.key()?.name;
                 self.expect(":")?;
                 if fields.insert(k.clone(), self.annotation()?).is_some() {
                     return Err(Error::at(span, format!("duplicate field {k}")));
@@ -302,22 +302,23 @@ impl<'a> Parser<'a, '_> {
                 while self.take(".") {
                     key.push(self.key()?);
                 }
+                let names: Vec<_> = key.iter().map(|k| k.name.clone()).collect();
                 // Sorted paths with a common prefix are adjacent.
                 let after = keys
-                    .range(key.clone()..)
+                    .range(names.clone()..)
                     .next()
-                    .is_some_and(|k| k.starts_with(&key));
+                    .is_some_and(|k| k.starts_with(&names));
                 let before = keys
-                    .range(..key.clone())
+                    .range(..names.clone())
                     .next_back()
-                    .is_some_and(|k| key.starts_with(k));
+                    .is_some_and(|k| names.starts_with(k));
                 if before || after {
                     return Err(Error::at(
                         span,
-                        format!("conflicting attribute {}", key.join(".")),
+                        format!("conflicting attribute {}", names.join(".")),
                     ));
                 }
-                keys.insert(key.clone());
+                keys.insert(names);
                 self.expect("=")?;
                 fields.push((key, self.expr()?));
                 self.expect(";")?;

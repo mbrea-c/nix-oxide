@@ -3,6 +3,7 @@ type SshOptions = {
   port: Int,
   enabled: Bool,
 };
+
 (options: SshOptions) => {
   services.openssh.enable = options.enabled;
   services.openssh.ports = [options.port];

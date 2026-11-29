@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_nix-oxide");
+const BIN: &str = env!("CARGO_BIN_EXE_ox");
 pub struct Workspace(pub PathBuf);
 impl Workspace {
     pub fn new() -> Self {

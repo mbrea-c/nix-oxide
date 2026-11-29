@@ -3,6 +3,7 @@ type Host = {
   port: Int,
   enabled: Bool
 };
+
 {
   description = "Laptop configuration";
   inputs.inventory.url = "path:./inventory";

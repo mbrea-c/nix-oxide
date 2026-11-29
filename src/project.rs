@@ -1,4 +1,4 @@
-use crate::check::{Checker, Value, nix_path};
+use crate::check::{Checker, ReportType, Value, nix_path};
 use crate::parser::parse;
 use crate::syntax::{Error, Form, Span, Type};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,7 +57,6 @@ pub struct Artifact {
     pub ty: Type,
     pub output: PathBuf,
     pub code: String,
-    pub hovers: Vec<(Span, Type)>,
 }
 pub struct Project<'a> {
     buffers: &'a Buffers,
@@ -74,6 +73,31 @@ impl<'a> Project<'a> {
         }
     }
     pub fn load(&mut self, path: &Path, output: &Path) -> std::result::Result<Type, Diagnostic> {
+        self.load_with_types(path, output, &mut |_, _| {})
+    }
+
+    pub fn type_at(buffers: &'a Buffers, path: &Path, offset: usize) -> Option<(Span, Type)> {
+        let mut target: Option<(Span, Type)> = None;
+        Self::new(buffers)
+            .load_with_types(path, &path.with_extension("nix"), &mut |span, ty| {
+                if span.contains(&offset)
+                    && target
+                        .as_ref()
+                        .is_none_or(|(best, _)| span.len() < best.len())
+                {
+                    target = Some((span.clone(), ty.clone()));
+                }
+            })
+            .ok()?;
+        target
+    }
+
+    fn load_with_types(
+        &mut self,
+        path: &Path,
+        output: &Path,
+        report_type: &mut ReportType<'_>,
+    ) -> std::result::Result<Type, Diagnostic> {
         if let Some(file) = self.files.get(path) {
             return Ok(file.ty.clone());
         }
@@ -86,8 +110,7 @@ impl<'a> Project<'a> {
             })?,
         };
         self.active.insert(path.into());
-        let mut hovers = Vec::new();
-        let result = self.compile(path, output, &source, &mut hovers);
+        let result = self.compile(path, output, &source, report_type);
         self.active.remove(path);
         let v = result.map_err(|error| Diagnostic {
             path: path.into(),
@@ -98,7 +121,6 @@ impl<'a> Project<'a> {
         self.files.insert(
             path.into(),
             Artifact {
-                hovers,
                 ty: v.ty,
                 output: output.into(),
                 code: format!("{HEADER}{}\n", v.nix),
@@ -111,7 +133,7 @@ impl<'a> Project<'a> {
         path: &Path,
         output: &Path,
         source: &str,
-        hovers: &mut Vec<(Span, Type)>,
+        report_type: &mut ReportType<'_>,
     ) -> crate::syntax::Result<Value> {
         let file = parse(source)?;
         let dir = output.parent().unwrap();
@@ -143,7 +165,7 @@ impl<'a> Project<'a> {
             };
             Ok(Value::new(ty, format!("(import {})", nix_path(dir, &dest))))
         };
-        let v = Checker::run(&file, source, path, dir, hovers, &mut import)?;
+        let v = Checker::run(&file, source, path, dir, report_type, &mut import)?;
         if path.file_name().is_some_and(|s| s == "flake.ox") {
             let valid = matches!((&file.body.form,&v.ty),(Form::Record(_),Type::Record(attrs)) if matches!(attrs.get("outputs"),Some(Type::Function(..))));
             if !valid {

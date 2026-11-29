@@ -66,7 +66,13 @@ pub struct Expr {
     pub span: Span,
     pub form: Form,
 }
-pub type Fields = Vec<(Vec<String>, Expr)>;
+#[derive(Debug)]
+pub struct AttributeKey {
+    pub name: String,
+    pub span: Span,
+}
+
+pub type Fields = Vec<(Vec<AttributeKey>, Expr)>;
 #[derive(Debug)]
 pub enum Form {
     Int(i64),
@@ -79,7 +85,7 @@ pub enum Form {
     Let(Vec<(String, Expr)>, Box<Expr>),
     Lambda(String, Option<Annotation>, Box<Expr>),
     Call(Box<Expr>, Box<Expr>),
-    Select(Box<Expr>, String),
+    Select(Box<Expr>, AttributeKey),
     Cast(Box<Expr>, Annotation),
     Import(String),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
