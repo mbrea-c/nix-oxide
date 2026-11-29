@@ -20,7 +20,7 @@
               fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ./examples ];
             };
             cargoLock.lockFile = ./Cargo.lock;
-            nativeCheckInputs = [ pkgs.nix ];
+            nativeCheckInputs = [ pkgs.nix pkgs.git ];
             preCheck = ''
               export NIX_REMOTE="local?root=$TMPDIR/test-store"
               export XDG_CACHE_HOME="$TMPDIR/cache"

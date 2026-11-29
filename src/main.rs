@@ -2,6 +2,7 @@ mod check;
 mod format;
 mod lsp;
 mod parser;
+mod prepare;
 mod project;
 mod semantic;
 mod syntax;
@@ -40,6 +41,18 @@ enum Command {
         /// Verify that generated files are current
         #[arg(long)]
         check: bool,
+    },
+    /// Prepare a source-only flake outside the checkout and print its Nix reference
+    FlakeRef {
+        #[arg(default_value = ".", value_name = "DIR")]
+        directory: PathBuf,
+    },
+    /// Update the source flake.lock using Nix (optionally only the named inputs)
+    Update {
+        #[arg(long = "flake", default_value = ".", value_name = "DIR")]
+        directory: PathBuf,
+        #[arg(value_name = "INPUT")]
+        inputs: Vec<String>,
     },
     /// Format source files in place, or pass - to format stdin to stdout
     Fmt {
@@ -157,6 +170,10 @@ fn compile(file: &Path, dest: Option<&Path>, verify: bool) -> CliResult<()> {
     let buffers = Buffers::new();
     let mut project = Project::new(&buffers);
     project.load(&path, &output).map_err(|d| d.render())?;
+    write_artifacts(&project, verify)
+}
+
+fn write_artifacts(project: &Project<'_>, verify: bool) -> CliResult<()> {
     let mut targets = BTreeSet::new();
     let mut changed = Vec::new();
     for f in project.files.values().chain(&project.helpers) {
@@ -195,6 +212,16 @@ fn compile(file: &Path, dest: Option<&Path>, verify: bool) -> CliResult<()> {
 
 fn run() -> CliResult<()> {
     match Cli::parse().command {
+        Some(Command::FlakeRef { directory }) => {
+            println!(
+                "{}",
+                prepare::flake_ref(&directory).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some(Command::Update { directory, inputs }) => {
+            prepare::update(&directory, &inputs).map_err(|e| e.to_string())
+        }
         Some(Command::Check { file }) => check_file(&file),
         Some(Command::Compile {
             file,

@@ -192,6 +192,8 @@ Install `ox` on your path with `cargo install --locked --path .`.
 
 | Command                         | Behavior                                                                                        |
 | ------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `ox flake-ref [dir]`            | Prepare a complete flake and print a reusable `path:` reference.                                |
+| `ox update [input …] [--flake dir]` | Use Nix to update the source checkout’s `flake.lock`.                                        |
 | `ox check [file.ox]`            | Check the local import graph and print the inferred type.                                       |
 | `ox compile [file.ox]`          | Emit a sibling `.nix` file for the entry point and each imported Oxide source.                  |
 | `ox compile file.ox -o out.nix` | Choose the entry point’s output path. References in that file are relative to its new location. |
@@ -201,10 +203,33 @@ Install `ox` on your path with `cargo install --locked --path .`.
 | `ox fmt -`                      | Read source on stdin and print formatted source on stdout.                                      |
 | `ox lsp`                        | Run the language server over stdio.                                                             |
 
-The default entry point is `./flake.ox`. It contains an attribute set with an
-`outputs` function. Publish the generated `flake.nix` and its generated imports
-alongside your sources. Build each Oxide input flake in its own project. Nix
-resolves the flake inputs and maintains `flake.lock`. In this prototype all
+### Source-only flakes
+
+Keep `flake.ox` and `flake.lock` in the checkout. From that directory:
+
+```sh
+ox update nixpkgs                    # omit the input name to update them all
+ref=$(ox flake-ref)
+nix flake show "$ref"
+nix build "$ref#hello"
+nixos-rebuild build --flake "$ref#laptop"
+```
+
+`ox flake-ref` snapshots tracked files and non-ignored new files, including
+working-tree edits, native Nix and other assets. In a plain directory it also
+honors Git ignore rules. Keep local inputs and symlink targets inside the
+snapshot. It compiles every included `.ox`, so directory-discovered modules
+and relative input flakes work. Git and Nix must be on `PATH`.
+
+The reference points into the Nix store. Ox keeps a GC root under
+`$XDG_CACHE_HOME/ox/flakes` (usually `~/.cache/ox/flakes`), keyed by the
+source snapshot, including its lockfile, and the compiler binary. Running
+`ox flake-ref` after an edit gives you the current reference. Removing its GC
+root allows Nix to collect an old tree. Use `ox update` to write a lockfile
+back to the checkout.
+
+For a published repository that downstream users consume directly by Git URL,
+`ox compile` still emits a normal `flake.nix` and its imports. In this prototype all
 **flake inputs** enter the language as `Dyn`, including inputs produced by
 another Oxide project. Static type sharing currently works between local `.ox`
 file imports.

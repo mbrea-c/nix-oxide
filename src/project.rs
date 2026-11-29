@@ -60,6 +60,7 @@ pub struct Artifact {
 }
 pub struct Project<'a> {
     buffers: &'a Buffers,
+    source_root: Option<&'a Path>,
     pub files: BTreeMap<PathBuf, Artifact>,
     pub helpers: Vec<Artifact>,
     active: BTreeSet<PathBuf>,
@@ -69,9 +70,16 @@ impl<'a> Project<'a> {
     pub fn new(buffers: &'a Buffers) -> Self {
         Self {
             buffers,
+            source_root: None,
             files: BTreeMap::new(),
             helpers: Vec::new(),
             active: BTreeSet::new(),
+        }
+    }
+    pub fn in_snapshot(buffers: &'a Buffers, root: &'a Path) -> Self {
+        Self {
+            source_root: Some(root),
+            ..Self::new(buffers)
         }
     }
     pub fn load(&mut self, path: &Path, output: &Path) -> std::result::Result<Type, Diagnostic> {
@@ -141,6 +149,15 @@ impl<'a> Project<'a> {
         let dir = output.parent().unwrap();
         let mut import = |p: &str, span: &Span| {
             let target = absolute(&path.parent().unwrap().join(p));
+            if self
+                .source_root
+                .is_some_and(|root| !target.starts_with(root))
+            {
+                return Err(Error::at(
+                    span.clone(),
+                    format!("import {p} is outside the prepared flake"),
+                ));
+            }
             let (ty, dest) = match target.extension().and_then(|s| s.to_str()) {
                 Some("ox") => {
                     if self.active.contains(&target) {
@@ -153,7 +170,10 @@ impl<'a> Project<'a> {
                     (ty, dest)
                 }
                 Some("nix") => {
-                    if !target.is_file() {
+                    // Every Ox file in a snapshot will get its Nix sibling before publication.
+                    let will_compile =
+                        self.source_root.is_some() && target.with_extension("ox").is_file();
+                    if !target.is_file() && !will_compile {
                         return Err(Error::at(span.clone(), format!("missing Nix import {p}")));
                     }
                     (Type::Dyn, target)

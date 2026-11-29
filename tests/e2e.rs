@@ -1,3 +1,5 @@
+#[path = "prepare/mod.rs"]
+mod prepare;
 mod protocol;
 mod support;
 
