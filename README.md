@@ -246,7 +246,9 @@ display columns. For 80 columns, use `ox fmt --max-width 80` and set the
 server command to `["ox", "lsp", "--max-width", "80"]`. A wrapped parameter
 or argument list puts each item on its own line. List literals use `[a, b]` on
 one line and a trailing comma after the last item when printed vertically.
-The parser accepts either spelling. A single token, such as a
+The parser accepts either spelling. A single-field attribute set prints as
+`{ host = host; }` when it fits. Comments inside the set and multiline field
+values keep it expanded. A single token, such as a
 string literal, can exceed the limit. Whitespace between tokens is optional
 where the tokens can still be distinguished.
 

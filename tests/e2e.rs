@@ -600,7 +600,12 @@ fn list_trailing_commas_follow_the_printed_layout() {
             "20",
             "[\n  1, # first\n  2, # last\n]\n",
         ),
-        ("[{ k=1; }]", "80", "[\n  {\n    k = 1;\n  },\n]\n"),
+        ("[{ k=1; }]", "80", "[{ k = 1; }]\n"),
+        (
+            "[{ k=1; other=2; }]",
+            "80",
+            "[\n  {\n    k = 1;\n    other = 2;\n  },\n]\n",
+        ),
         ("[obj:f,]", "7", "[obj:f]\n"),
         (
             "[1,2]+reallylongname",
@@ -614,4 +619,57 @@ fn list_trailing_commas_follow_the_printed_layout() {
         assert_eq!(actual, expected, "{src}");
         assert_eq!(fmt(&actual, width), actual, "{src}");
     }
+}
+
+#[test]
+fn single_field_attribute_sets_fit_in_bindings_and_calls() {
+    let w = Workspace::new();
+    let fmt =
+        |src: &str, width: &str| ok(w.stdin(&["fmt", "--max-width", width, "-"], src.as_bytes()));
+    let src = "{root=den.lib.resolveEntity(\"host\",{\nhost=host;\n});ctx={\nhost=host;\n};}";
+    let flat = "{\n  root = den.lib.resolveEntity(\"host\", { host = host; });\n  ctx = { host = host; };\n}\n";
+    let wrapped_call = "{\n  root = den.lib.resolveEntity(\n    \"host\",\n    { host = host; }\n  );\n  ctx = { host = host; };\n}\n";
+    for (input, width, expected) in [
+        (src, "57", flat),
+        (src, "56", wrapped_call),
+        (
+            "{ctx={host=host;};a=0;}",
+            "24",
+            "{\n  ctx = {\n    host = host;\n  };\n  a = 0;\n}\n",
+        ),
+        (
+            "{host=host; # keep\n}",
+            "120",
+            "{\n  host = host; # keep\n}\n",
+        ),
+        (
+            "{host=let x=1; in x;}",
+            "120",
+            "{\n  host = let\n    x = 1;\n  in x;\n}\n",
+        ),
+        (
+            "{ nested.foo={x=1;}; }",
+            "120",
+            "{ nested.foo = { x = 1; }; }\n",
+        ),
+        (
+            "{ x={a=1; b=2;}; }",
+            "120",
+            "{\n  x = {\n    a = 1;\n    b = 2;\n  };\n}\n",
+        ),
+        ("Host {port=2;}", "120", "Host { port = 2; }\n"),
+        (
+            "{ f(self): Int = 3; }",
+            "120",
+            "{\n  f(self): Int = 3;\n}\n",
+        ),
+        ("[1,{x=1;}]", "12", "[\n  1,\n  {\n    x = 1;\n  },\n]\n"),
+        ("{x=\"界\";}", "13", "{ x = \"界\"; }\n"),
+        ("{x=\"界\";}", "12", "{\n  x = \"界\";\n}\n"),
+    ] {
+        let actual = fmt(input, width);
+        assert_eq!(actual, expected, "{input} at width {width}");
+        assert_eq!(fmt(&actual, width), actual);
+    }
+    assert_eq!(fmt(wrapped_call, "120"), flat);
 }

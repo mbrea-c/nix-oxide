@@ -149,6 +149,7 @@ pub enum NameRole {
     Function,
     PatternDelimiter,
     OptionalDelimiter,
+    SingleFieldDelimiter,
     MethodOperator,
     Keyword,
 }
@@ -493,6 +494,7 @@ impl<'a> Parser<'a, '_> {
         Ok(e)
     }
     fn record(&mut self, constructor: Option<AttributeKey>) -> Result<Form> {
+        let open = self.tokens[self.i - 1].span.start;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         let mut method_names = BTreeSet::new();
@@ -537,6 +539,13 @@ impl<'a> Parser<'a, '_> {
             self.expect(";")?;
         }
 
+        if fields.len() == 1 && methods.is_empty() {
+            (self.mark)(open, NameRole::SingleFieldDelimiter);
+            (self.mark)(
+                self.tokens[self.i - 2].span.start,
+                NameRole::SingleFieldDelimiter,
+            );
+        }
         Ok(Form::Record(Record {
             constructor,
             fields,

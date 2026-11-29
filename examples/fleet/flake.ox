@@ -10,7 +10,5 @@ interface Host {
   inputs.policy.url = "path:./policy";
   outputs = { inventory, policy, ... } => let
     laptop = inventory.lib.laptop as Host;
-  in {
-    nixosModules.default = policy.lib.ssh(laptop);
-  };
+  in { nixosModules.default = policy.lib.ssh(laptop); };
 }

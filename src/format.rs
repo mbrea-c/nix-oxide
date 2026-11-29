@@ -6,12 +6,15 @@ use unicode_width::UnicodeWidthStr;
 pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut tokens = lex(source)?;
     let mut optional_delimiters = BTreeSet::new();
+    let mut single_field_delimiters = BTreeSet::new();
     let mut patterns = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
     let file = parse_tokens(tokens.clone(), &mut |offset, role| {
         if role == NameRole::OptionalDelimiter {
             optional_delimiters.insert(offset);
+        } else if role == NameRole::SingleFieldDelimiter {
+            single_field_delimiters.insert(offset);
         } else if role == NameRole::PatternDelimiter {
             patterns.insert(offset);
         } else if role == NameRole::MethodOperator {
@@ -27,7 +30,13 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut newline = false;
     let mut between_items = false;
     let mut end = 0;
-    let sizes = comma_groups(&tokens, &patterns, &selectors, &names);
+    let sizes = group_widths(
+        &tokens,
+        &patterns,
+        &single_field_delimiters,
+        &selectors,
+        &names,
+    );
     let mut groups = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         if t.kind == Kind::Eof {
@@ -64,10 +73,8 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             && !previous.is_some_and(|p| selectors.contains(&p.span.start))
             && prev != "."
             && !matches!(next, "=" | "." | ":");
-        let pattern_brace = patterns.contains(&t.span.start);
-        let closes_group =
-            (matches!(s, ")" | "]") || (s == "}" && pattern_brace)) && groups.last() == Some(&true);
-        let closes = (s == "}" && !pattern_brace) || closes_group || (s == "in" && is_keyword);
+        let closes_group = matches!(s, "}" | ")" | "]") && groups.last() == Some(&true);
+        let closes = closes_group || (s == "in" && is_keyword);
         if closes {
             indent = indent.saturating_sub(1)
         }
@@ -90,11 +97,6 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         out.push_str(s);
         newline = false;
         match s {
-            "{" if !pattern_brace => {
-                groups.push(true);
-                indent += 1;
-                newline = true
-            }
             "(" | "[" | "<" | "{" => {
                 groups.push(vertical);
                 if vertical {
@@ -109,7 +111,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
                 indent += 1;
                 newline = true
             }
-            ";" => {
+            ";" if !single_field_delimiters.contains(&t.span.start) => {
                 newline = true;
             }
             "," if groups.last() == Some(&true) => newline = true,
@@ -131,12 +133,12 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     wrap(&out, max_width)
 }
 
-// Measure each comma-delimited group once. A comment or a nonempty record
-// forces the enclosing list to span lines. Its direct items then share a
-// single indentation level, including parameters with nested type annotations.
-fn comma_groups(
+// Measure groups from the inside out. A forced break in a record or a comment
+// also rules out printing any enclosing group on one line.
+fn group_widths(
     tokens: &[Token<'_>],
     patterns: &BTreeSet<usize>,
+    single_field_delimiters: &BTreeSet<usize>,
     selectors: &BTreeSet<usize>,
     names: &BTreeSet<usize>,
 ) -> Vec<Option<usize>> {
@@ -158,12 +160,15 @@ fn comma_groups(
             }
             ")" | "]" | "}" | ">" => {
                 if let Some((open, start, breaks, comma)) = stack.pop()
-                    && ((t.text == "]" && prev != "[")
-                        || (comma && t.text == ")")
-                        || patterns.contains(&t.span.start))
+                    && ((t.text == "]" && prev != "[") || (comma && t.text == ")") || t.text == "}")
                 {
                     sizes[open] = Some(if breaks == hard_breaks {
-                        width - start
+                        // A separator stays with the group. Before a closing list
+                        // bracket, the printed suffix is either that bracket or a comma.
+                        let suffix = tokens
+                            .get(i + 1)
+                            .is_some_and(|t| matches!(t.text, ";" | "," | "]"));
+                        width - start + usize::from(suffix)
                     } else {
                         usize::MAX
                     });
@@ -172,9 +177,12 @@ fn comma_groups(
             _ => {}
         }
         if t.kind == Kind::Comment
-            || t.text == ";"
+            || (t.text == ";" && !single_field_delimiters.contains(&t.span.start))
             || (t.text == "let" && !names.contains(&t.span.start))
-            || (prev == "{" && t.text != "}" && !patterns.contains(&tokens[i - 1].span.start))
+            || (prev == "{"
+                && t.text != "}"
+                && !patterns.contains(&tokens[i - 1].span.start)
+                && !single_field_delimiters.contains(&tokens[i - 1].span.start))
         {
             hard_breaks += 1;
         }
@@ -216,7 +224,7 @@ fn wrap(source: &str, max_width: usize) -> Result<String> {
     Ok(out)
 }
 
-// Lists that fit on one line in the first pass stay together when a prefix
+// Inline lists and attribute sets stay together when a prefix
 // or suffix later forces the surrounding expression to wrap.
 fn wrap_tokens(code: &str, width: usize) -> Result<Vec<Token<'_>>> {
     let mut units: Vec<Token<'_>> = Vec::new();
@@ -226,13 +234,13 @@ fn wrap_tokens(code: &str, width: usize) -> Result<Vec<Token<'_>>> {
             break;
         }
         match t.text {
-            "[" if width >= 2 => opens.push(units.len()),
-            "]" => {
+            "[" | "{" if width >= 2 => opens.push(units.len()),
+            "]" | "}" => {
                 if let Some(open) = opens.pop() {
                     units.truncate(open + 1);
-                    let list = &mut units[open];
-                    list.span.end = t.span.end;
-                    list.text = &code[list.span.clone()];
+                    let group = &mut units[open];
+                    group.span.end = t.span.end;
+                    group.text = &code[group.span.clone()];
                     continue;
                 }
             }
