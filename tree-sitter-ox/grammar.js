@@ -86,10 +86,21 @@ module.exports = grammar({
     identifier: _ => /[a-zA-Z_][a-zA-Z0-9_'-]*/,
     integer: _ => /-?[0-9]+/,
     boolean: _ => choice('true', 'false'),
-    string: $ => seq('"', repeat(choice(token.immediate(/[^"\\\x00-\x1f]+/), $.escape_sequence)), token.immediate('"')),
-    escape_sequence: _ => token.immediate(/\\(["\\\/bfnrt]|u[0-9A-Fa-f]{4})/),
+    string: $ => choice(
+      seq('"', optional($.string_content), token.immediate('"')),
+      seq("''", optional(alias($._indented_content, $.string_content)), token.immediate("''")),
+    ),
+    string_content: $ => repeat1(choice(
+      token.immediate(/[^"\\$\x00-\x1f]+|\$\$|\$/), $.escape_sequence, $.interpolation,
+    )),
+    _indented_content: $ => repeat1(choice(
+      token.immediate(/[^'$]+|\$\$|\$|'/), alias($._indented_escape, $.escape_sequence), $.interpolation,
+    )),
+    interpolation: $ => seq(token.immediate('${'), $._expression, '}'),
+    escape_sequence: _ => token.immediate(/\\(["\\\/$bfnrt]|u[0-9A-Fa-f]{4})/),
+    _indented_escape: _ => token.immediate(/''('|\$|\\[\s\S])/),
     path: _ => /(\.\/|\.\.\/)[a-zA-Z0-9._+-]+(\/[a-zA-Z0-9._+-]+)*/,
     lookup_path: _ => /<[a-zA-Z0-9._+-]+(\/[a-zA-Z0-9._+-]+)*>/,
-    comment: _ => token(seq('#', /[^\n]*/)),
+    comment: _ => token(choice(seq('#', /[^\n]*/), /\/\*[^*]*\*+([^/*][^*]*\*+)*\//)),
   },
 });

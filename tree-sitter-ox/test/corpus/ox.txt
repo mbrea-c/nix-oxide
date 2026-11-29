@@ -162,9 +162,11 @@ let load = x => import ./settings.nix; in if true then {
               (lookup_path))))
         (attribute
           (attribute_path
-            (string))
+            (string
+              (string_content)))
           (string
-            (escape_sequence))))
+            (string_content
+              (escape_sequence)))))
       (attribute_set
         (attribute
           (attribute_path
@@ -249,3 +251,34 @@ Incremental recovery at an incomplete field
       (attribute_path
         (identifier))
       (MISSING identifier))))
+
+========================
+Indented script and nested Ox interpolation
+========================
+
+{ text = /* bash */ ''
+  echo ''${HOME} ${{ value = "hello ${host}"; }.value}
+''; }
+
+---
+
+(source_file
+  (attribute_set
+    (attribute
+      (attribute_path
+        (identifier))
+      (comment)
+      (string
+        (string_content
+          (escape_sequence)
+          (interpolation
+            (selection
+              (attribute_set
+                (attribute
+                  (attribute_path
+                    (identifier))
+                  (string
+                    (string_content
+                      (interpolation
+                        (identifier))))))
+              (identifier))))))))

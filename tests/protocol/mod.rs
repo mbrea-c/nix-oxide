@@ -423,3 +423,40 @@ fn lsp_formats_lists_and_attribute_sets_at_its_configured_width() {
         "{\n  short = [1];\n  ctx = { x = 1; };\n  long = [\n    111,\n    222,\n    333,\n  ];\n}\n"
     );
 }
+
+#[test]
+fn interpolation_hover_and_semantic_tokens_inside_embedded_lua() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("embedded.ox")).unwrap();
+    let source = "host: String => { extraConfigLua = ''\r\n  print(\"🦊 ${host}\")\r\n''; }";
+    let col = "  print(\"🦊 ${".encode_utf16().count();
+    for augment in [true, false] {
+        let mut requests = vec![
+            json!({"id":0,"method":"initialize","params":{"capabilities":{"textDocument":{"semanticTokens":{"augmentsSyntaxTokens":augment}}}}}),
+            open(&uri, source),
+            json!({"id":1,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":uri.as_str()}}}),
+            json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":uri.as_str()},"position":{"line":1,"character":col+1}}}),
+        ];
+        requests.extend(shutdown());
+        let frames = session(&w, requests);
+        let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+            ["tokenTypes"];
+        let tokens = highlights(source, response(&frames, 1), legend);
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|(v, k)| v == "host" && k == "parameter")
+                .count(),
+            2
+        );
+        assert_eq!(
+            tokens
+                .iter()
+                .any(|(v, k)| v.contains("print") && k == "string"),
+            !augment
+        );
+        let hover = &response(&frames, 2)["result"];
+        assert_eq!(hover["contents"]["value"], "String");
+        assert_eq!(hover["range"]["start"], json!({"line":1,"character":col}));
+    }
+}

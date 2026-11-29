@@ -1,5 +1,5 @@
 use crate::parser::{self, Kind, NameRole, Token};
-use crate::syntax::{Expr, Form, LambdaParam, Method};
+use crate::syntax::{Expr, Form, LambdaParam, Method, StringPart};
 use std::collections::BTreeMap;
 
 pub const LEGEND: &[&str] = &[
@@ -79,6 +79,13 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 roles.insert(key.span.start, NameRole::Function);
             }
         }
+        Form::Template { parts, .. } => {
+            for part in parts {
+                if let StringPart::Expression(e) = part {
+                    resolve(e, env, roles, false);
+                }
+            }
+        }
         Form::List(items) => {
             for item in items {
                 resolve(item, env, roles, false);
@@ -148,7 +155,13 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             "type"
         }
         Kind::Word => "variable",
-        Kind::String | Kind::Path | Kind::Lookup => "string",
+        Kind::String
+        | Kind::StringStart
+        | Kind::StringEnd
+        | Kind::StringContent
+        | Kind::Path
+        | Kind::Lookup => "string",
+        Kind::HoleStart | Kind::HoleEnd => "operator",
         Kind::Number => "number",
         Kind::Comment => "comment",
         Kind::Symbol if matches!(t.text, "=" | "=>" | "+" | "&" | "::" | "@" | "?" | "...") => {
@@ -158,51 +171,26 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
     })
 }
 
-pub fn full(source: &str) -> Vec<usize> {
-    let mut tokens = Vec::new();
-    let mut locations = Vec::new();
-    let mut offset = 0;
-    let mut after_list = false;
-    // Oxide strings are single-line. Restart at each line so an unfinished
-    // string can't hide the rest of a file, and exclude CRLF from token lengths.
-    for (line, raw) in source.split_inclusive('\n').enumerate() {
-        let text = raw.trim_end_matches(['\r', '\n']);
-        let (mut end, mut column) = (0, 0);
-        for item in parser::scan(text, &mut after_list) {
-            let mut t = match item {
-                Ok(t) if t.kind == Kind::Eof => break,
-                Ok(t) => t,
-                Err(err) => {
-                    let fragment = &text[err.span.clone()];
-                    let kind = if fragment.starts_with('"') {
-                        Kind::String
-                    } else if fragment.starts_with("./") || fragment.starts_with("../") {
-                        Kind::Path
-                    } else {
-                        Kind::Symbol
-                    };
-                    Token {
-                        kind,
-                        text: fragment,
-                        span: err.span,
-                    }
+pub fn full(source: &str, augments_syntax: bool) -> Vec<usize> {
+    let tokens: Vec<_> = parser::scan(source)
+        .map(|item| {
+            item.unwrap_or_else(|err| {
+                let text = &source[err.span.clone()];
+                let kind = if text.starts_with('"') {
+                    Kind::String
+                } else if text.starts_with("./") || text.starts_with("../") {
+                    Kind::Path
+                } else {
+                    Kind::Symbol
+                };
+                Token {
+                    kind,
+                    text,
+                    span: err.span,
                 }
-            };
-            column += text[end..t.span.start].encode_utf16().count();
-            let length = t.text.encode_utf16().count();
-            locations.push((line, column, length));
-            column += length;
-            end = t.span.end;
-            t.span = offset + t.span.start..offset + t.span.end;
-            tokens.push(t);
-        }
-        offset += raw.len();
-    }
-    tokens.push(Token {
-        kind: Kind::Eof,
-        text: "",
-        span: offset..offset,
-    });
+            })
+        })
+        .collect();
     let mut roles = Roles::new();
     let file = parser::parse_tokens(tokens.clone(), &mut |start, role| {
         roles.insert(start, role);
@@ -219,17 +207,39 @@ pub fn full(source: &str) -> Vec<usize> {
     let mut data = Vec::new();
     let (mut prev_line, mut prev_start) = (0, 0);
     let mut prev = "";
-    for (t, (line, column, length)) in tokens.iter().zip(locations) {
-        if let Some(name) = category(t, roles.get(&t.span.start), prev) {
-            let ty = LEGEND.iter().position(|&s| s == name).unwrap();
-            let delta = if line == prev_line {
-                column - prev_start
-            } else {
-                column
-            };
-            data.extend([line - prev_line, delta, length, ty, 0]);
-            (prev_line, prev_start) = (line, column);
+    let (mut line, mut column, mut end) = (0, 0, 0);
+    for t in &tokens {
+        let ty = category(t, roles.get(&t.span.start), prev)
+            .filter(|name| {
+                !(augments_syntax
+                    && *name == "string"
+                    && matches!(t.kind, Kind::String | Kind::StringContent))
+            })
+            .and_then(|name| LEGEND.iter().position(|&s| s == name));
+        // Report each line separately in UTF-16, including multiline literals.
+        for (segment, kind) in [(&source[end..t.span.start], None), (t.text, ty)] {
+            for raw in segment.split_inclusive('\n') {
+                let length = raw.trim_end_matches(['\r', '\n']).encode_utf16().count();
+                if let Some(ty) = kind
+                    && length > 0
+                {
+                    let delta = if line == prev_line {
+                        column - prev_start
+                    } else {
+                        column
+                    };
+                    data.extend([line - prev_line, delta, length, ty, 0]);
+                    (prev_line, prev_start) = (line, column);
+                }
+                if raw.ends_with('\n') {
+                    line += 1;
+                    column = 0;
+                } else {
+                    column += length;
+                }
+            }
         }
+        end = t.span.end;
         if t.kind != Kind::Comment {
             prev = t.text;
         }

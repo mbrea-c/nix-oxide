@@ -12,14 +12,16 @@ impl Value {
     }
 }
 
-pub fn quote(s: &str) -> String {
-    let escaped = s
-        .replace('\\', "\\\\")
+fn escaped_string(s: &str) -> String {
+    s.replace('\\', "\\\\")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
         .replace('"', "\\\"")
-        .replace("${", "\\${");
+}
+
+pub fn quote(s: &str) -> String {
+    let escaped = escaped_string(s).replace("${", "\\${");
     format!("\"{escaped}\"")
 }
 
@@ -183,6 +185,19 @@ fn compatible(expected: &Type, actual: &Type, check_receivers: bool) -> bool {
     }
 }
 
+fn interpolatable(ty: &Type) -> bool {
+    match ty {
+        Type::String | Type::Path | Type::Dyn => true,
+        Type::Record(fields) => match fields.get("__toString") {
+            Some(Type::Function(_, ret)) => interpolatable(ret),
+            Some(Type::Dyn) => true,
+            Some(_) => false,
+            None => fields.get("outPath").is_some_and(interpolatable),
+        },
+        _ => false,
+    }
+}
+
 fn expect(ty: &Type, v: &Value, span: &Span) -> Result<()> {
     if accepts(ty, &v.ty) {
         Ok(())
@@ -334,6 +349,13 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
         Call(a, b) | Add(a, b) => {
             free_variables(a, names);
             free_variables(b, names);
+        }
+        Template { parts, .. } => {
+            for part in parts {
+                if let StringPart::Expression(e) = part {
+                    free_variables(e, names);
+                }
+            }
         }
         List(items) => {
             for v in items {
@@ -575,6 +597,34 @@ impl<'a> Checker<'a> {
             ),
             Bool(b) => (Type::Bool, b.to_string()),
             String(s) => (Type::String, quote(s)),
+            Template { indented, parts } => {
+                let delim = if *indented { "''" } else { "\"" };
+                let mut code = delim.to_owned();
+                for part in parts {
+                    match part {
+                        StringPart::Text(t) if *indented => code.push_str(t),
+                        StringPart::Text(t) => {
+                            // Escape dollars even at a fragment boundary, where a
+                            // trailing dollar could otherwise swallow the next hole.
+                            code.push_str(&escaped_string(t).replace('$', "\\$"));
+                        }
+                        StringPart::Expression(x) => {
+                            let v = self.expr(x, env)?;
+                            if !interpolatable(&v.ty) {
+                                return Err(Error::at(
+                                    x.span.clone(),
+                                    format!("cannot interpolate {} into a string", v.ty),
+                                ));
+                            }
+                            code.push_str("${");
+                            code.push_str(&v.nix);
+                            code.push('}');
+                        }
+                    }
+                }
+                code.push_str(delim);
+                (Type::String, code)
+            }
             Path(p) => (
                 Type::Path,
                 nix_path(self.out_dir, &self.path.parent().unwrap().join(p)),

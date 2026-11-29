@@ -1,4 +1,4 @@
-use crate::parser::{Kind, NameRole, Token, lex, parse_tokens};
+use crate::parser::{Kind, NameRole, Token, lex, parse_tokens, whole_strings};
 use crate::syntax::Result;
 use std::collections::BTreeSet;
 use unicode_width::UnicodeWidthStr;
@@ -23,8 +23,10 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             names.insert(offset);
         }
     })?;
+    tokens = whole_strings(source, tokens);
     tokens.retain(|t| !optional_delimiters.contains(&t.span.start));
     let mut previous: Option<&Token> = None;
+    let mut literal_newlines = BTreeSet::new();
     let mut out = String::new();
     let mut indent = 0usize;
     let mut newline = false;
@@ -58,6 +60,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             } else {
                 start_line(&mut out, indent)
             }
+            literal_newlines.extend(s.trim_end().match_indices('\n').map(|(i, _)| out.len() + i));
             out.push_str(s.trim_end());
             newline = true;
             end = t.span.end;
@@ -94,6 +97,9 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             let column = out.rsplit('\n').next().unwrap_or("").width();
             flat.saturating_add(column) > max_width
         });
+        if t.kind == Kind::String {
+            literal_newlines.extend(s.match_indices('\n').map(|(i, _)| out.len() + i));
+        }
         out.push_str(s);
         newline = false;
         match s {
@@ -130,7 +136,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         end = t.span.end;
     }
     out.push('\n');
-    wrap(&out, max_width)
+    wrap(&out, max_width, &literal_newlines)
 }
 
 // Measure groups from the inside out. A forced break in a record or a comment
@@ -177,6 +183,7 @@ fn group_widths(
             _ => {}
         }
         if t.kind == Kind::Comment
+            || t.text.contains('\n')
             || (t.text == ";" && !single_field_delimiters.contains(&t.span.start))
             || (t.text == "let" && !names.contains(&t.span.start))
             || (prev == "{"
@@ -194,10 +201,16 @@ fn group_widths(
 // The first pass fixes syntax, comment placement, and hard breaks (records and
 // let bindings). Reflow each resulting line at token boundaries. Continuation
 // indentation carries into any block opened on the last segment of a line.
-fn wrap(source: &str, max_width: usize) -> Result<String> {
+fn wrap(source: &str, max_width: usize, literal_newlines: &BTreeSet<usize>) -> Result<String> {
     let mut out = String::new();
     let mut levels = vec![0usize];
-    for line in source.lines() {
+    let mut start = 0;
+    for (end, _) in source
+        .match_indices('\n')
+        .filter(|(i, _)| !literal_newlines.contains(i))
+    {
+        let line = &source[start..end];
+        start = end + 1;
         let code = line.trim_start_matches(' ');
         if code.is_empty() {
             out.push('\n');
@@ -211,7 +224,7 @@ fn wrap(source: &str, max_width: usize) -> Result<String> {
             levels[level]
         };
         levels.truncate(level + 1);
-        let last_indent = if base.saturating_add(code.width()) <= max_width {
+        let last_indent = if code.contains('\n') || base.saturating_add(code.width()) <= max_width {
             out.extend(std::iter::repeat_n(' ', base));
             out.push_str(code);
             out.push('\n');
@@ -229,7 +242,7 @@ fn wrap(source: &str, max_width: usize) -> Result<String> {
 fn wrap_tokens(code: &str, width: usize) -> Result<Vec<Token<'_>>> {
     let mut units: Vec<Token<'_>> = Vec::new();
     let mut opens = Vec::new();
-    for t in lex(code)? {
+    for t in whole_strings(code, lex(code)?) {
         if t.kind == Kind::Eof {
             break;
         }

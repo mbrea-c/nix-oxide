@@ -86,8 +86,12 @@ options: Options => {
   `type Hosts = List<Host>;`, or `type View = Named & Ports;`. Aliases are
   file-local and can refer to later declarations.
 - **Values.** Use records with dotted or quoted keys, comma-separated lists,
-  relative paths, integer addition, and `if … then … else …`. Strings use JSON
-  escapes and literal text. Use `#` for line comments.
+  relative paths, integer addition, and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
+- **Strings.** `"hello ${name}"` interpolates an Ox expression. Double-quoted strings
+  accept JSON escapes and `\${name}` produces literal `${name}`. Indented multiline
+  strings use Nix's `'' … ''` delimiters and indentation rules. Within them,
+  `''${HOME}` passes a literal shell expansion through to the script. Interpolating
+  a path or derivation retains its Nix store context. Quoted attribute names are static.
 - **Functions and bindings.** Write `x => x` or `x: Int => x + 1` and call it with
   `f(41)`. Parentheses around a single parameter are optional, and the formatter
   omits them. Use parentheses for two or more positional parameters. Write `(x: Int, y: Int) => x + y` for a curried function.
@@ -295,8 +299,11 @@ and fold queries. The parser name is `ox` and the Neovim filetype is
 ```
 
 Open an `.ox` file and run `:InspectTree` to browse the syntax tree or
-`:Inspect` to see the captures under the cursor. Highlighting works as soon
-as the file opens, including while the language server starts.
+`:Inspect` to see the captures under the cursor. Lua in `extraConfigLua` and `__raw`, shell in `script` and build phases, and
+Vimscript in `extraConfigVim` are highlighted using the embedded language's parser.
+For an arbitrary field, write `value = /* sql */ "select 1";` or put `# sql`
+on the line before the string. The corresponding Tree-sitter language must be
+installed. Inside `${…}`, highlighting and hover use the Ox expression.
 
 ## Testing
 

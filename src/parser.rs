@@ -1,11 +1,19 @@
+mod strings;
 use crate::syntax::*;
 use std::collections::{BTreeMap, BTreeSet};
+pub use strings::whole_strings;
+use strings::{Mode, decode_text, text_len};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Word,
     Number,
     String,
+    StringStart,
+    StringContent,
+    StringEnd,
+    HoleStart,
+    HoleEnd,
     Path,
     Lookup,
     Symbol,
@@ -21,28 +29,62 @@ pub struct Token<'a> {
 }
 
 pub fn lex(source: &str) -> Result<Vec<Token<'_>>> {
-    scan(source, &mut false).collect()
+    scan(source).collect()
 }
 
 // Failed tokens consume their span so editor clients can continue past a typo.
-pub fn scan<'a>(source: &'a str, after_list: &mut bool) -> impl Iterator<Item = Result<Token<'a>>> {
+pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
+    let mut after_list = false;
     let bytes = source.as_bytes();
     let mut pos = 0;
+    let mut modes = Vec::new();
     std::iter::from_fn(move || {
         while pos < bytes.len() {
             let start = pos;
             let c = bytes[pos];
             let remaining = &source[pos..];
             pos += 1;
-            let kind = if c.is_ascii_whitespace() {
+            let kind = if let Some(Mode::Text { indented }) = modes.last().copied() {
+                let len = text_len(remaining, indented);
+                if len > 0 {
+                    pos = start + len;
+                    Kind::StringContent
+                } else if remaining.starts_with("${") {
+                    pos += 1;
+                    modes.push(Mode::Hole { braces: 0 });
+                    Kind::HoleStart
+                } else if !indented && matches!(c, b'\n' | b'\r') {
+                    modes.pop();
+                    return Some(Err(Error::at(start..pos, "unescaped newline in string")));
+                } else {
+                    pos += usize::from(indented);
+                    modes.pop();
+                    Kind::StringEnd
+                }
+            } else if c == b'}' && matches!(modes.last(), Some(Mode::Hole { braces: 0 })) {
+                modes.pop();
+                Kind::HoleEnd
+            } else if remaining.starts_with("''") {
+                pos += 1;
+                modes.push(Mode::Text { indented: true });
+                Kind::StringStart
+            } else if c.is_ascii_whitespace() {
                 continue;
+            } else if let Some(comment) = remaining.strip_prefix("/*") {
+                if let Some(end) = comment.find("*/") {
+                    pos = start + 4 + end;
+                } else {
+                    pos = bytes.len();
+                    return Some(Err(Error::at(start..pos, "unterminated block comment")));
+                }
+                Kind::Comment
             } else if c == b'#' {
                 while pos < bytes.len() && bytes[pos] != b'\n' {
                     pos += 1
                 }
                 Kind::Comment
             } else if c == b'<'
-                && !*after_list
+                && !after_list
                 && let Some(end) = remaining[1..]
                     .bytes()
                     .position(|b| !(b.is_ascii_alphanumeric() || b"._/-+".contains(&b)))
@@ -80,22 +122,17 @@ pub fn scan<'a>(source: &'a str, after_list: &mut bool) -> impl Iterator<Item = 
                 }
                 Kind::Number
             } else if c == b'"' {
-                let mut closed = false;
-                while pos < bytes.len() {
-                    match bytes[pos] {
-                        b'"' => {
-                            pos += 1;
-                            closed = true;
-                            break;
-                        }
-                        b'\\' => pos = (pos + 2).min(bytes.len()),
-                        _ => pos += 1,
-                    }
+                let end = pos + text_len(&source[pos..], false);
+                if bytes.get(end) == Some(&b'"') {
+                    pos = end + 1;
+                    Kind::String
+                } else if bytes.get(end) == Some(&b'$') {
+                    modes.push(Mode::Text { indented: false });
+                    Kind::StringStart
+                } else {
+                    pos = end;
+                    return Some(Err(Error::at(start..end, "unterminated string")));
                 }
-                if !closed {
-                    return Some(Err(Error::at(start..pos, "unterminated string")));
-                }
-                Kind::String
             } else if remaining.starts_with("...") {
                 pos += 2;
                 Kind::Symbol
@@ -103,13 +140,20 @@ pub fn scan<'a>(source: &'a str, after_list: &mut bool) -> impl Iterator<Item = 
                 pos += 1;
                 Kind::Symbol
             } else if b"{}()[]=.:,;<>+&?@".contains(&c) {
+                if let Some(Mode::Hole { braces }) = modes.last_mut() {
+                    match c {
+                        b'{' => *braces += 1,
+                        b'}' => *braces -= 1,
+                        _ => {}
+                    }
+                }
                 Kind::Symbol
             } else {
                 pos = start + remaining.chars().next().unwrap().len_utf8();
                 return Some(Err(Error::at(start..pos, "unexpected character")));
             };
             if kind != Kind::Comment {
-                *after_list = &source[start..pos] == "List";
+                after_list = &source[start..pos] == "List";
             }
             return Some(Ok(Token {
                 kind,
@@ -132,12 +176,12 @@ pub const KEYWORDS: &[&str] = &[
 pub const BUILTIN_TYPES: &[&str] = &["Bool", "Int", "String", "Path", "List", "Dyn"];
 
 fn decode(t: &Token) -> Result<String> {
-    let s: String =
-        serde_json::from_str(t.text).map_err(|e| Error::at(t.span.clone(), e.to_string()))?;
-    if s.contains('\0') {
-        return Err(Error::at(t.span.clone(), "Nix strings cannot contain NUL"));
-    }
-    Ok(s)
+    let raw = t
+        .text
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| Error::at(t.span.clone(), "unterminated string"))?;
+    decode_text(raw, t)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,6 +212,9 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
     let mut opens = Vec::new();
     let mut closes = vec![None; tokens.len()];
     for (i, t) in tokens.iter().enumerate() {
+        if t.kind != Kind::Symbol {
+            continue;
+        }
         match t.text {
             "(" | "{" => opens.push(i),
             ")" | "}" => {
@@ -275,6 +322,7 @@ impl<'a> Parser<'a, '_> {
         let span = self.cur().span.clone();
         let key = match self.cur().kind {
             Kind::String => decode(&self.bump())?,
+            Kind::StringStart => return Err(self.error("attribute names must be static strings")),
             Kind::Word => self.bump().text.into(),
             _ => return Err(self.error("expected an attribute name")),
         };
@@ -698,6 +746,39 @@ impl<'a> Parser<'a, '_> {
         }
         Ok(body.form)
     }
+    fn template(&mut self) -> Result<Form> {
+        let indented = self.bump().text == "''";
+        let mut parts = Vec::new();
+        loop {
+            match self.cur().kind {
+                Kind::StringEnd => {
+                    self.bump();
+                    break;
+                }
+                Kind::StringContent => {
+                    let t = self.bump();
+                    if t.text.contains('\0') {
+                        return Err(Error::at(t.span, "Nix strings cannot contain NUL"));
+                    }
+                    parts.push(StringPart::Text(if indented {
+                        t.text.to_owned()
+                    } else {
+                        decode_text(t.text, &t)?
+                    }));
+                }
+                Kind::HoleStart => {
+                    self.bump();
+                    parts.push(StringPart::Expression(self.expr()?));
+                    if self.cur().kind != Kind::HoleEnd {
+                        return Err(self.error("expected '}' after interpolation"));
+                    }
+                    self.bump();
+                }
+                _ => return Err(self.error("unterminated string")),
+            }
+        }
+        Ok(Form::Template { indented, parts })
+    }
     fn atom(&mut self) -> Result<Expr> {
         let start = self.cur().span.start;
         let form = if self.is_lambda_head() {
@@ -768,6 +849,7 @@ impl<'a> Parser<'a, '_> {
                             .map_err(|_| Error::at(t.span, "integer out of range"))?,
                     )
                 }
+                Kind::StringStart => self.template()?,
                 Kind::String => Form::String(decode(&self.bump())?),
                 Kind::Lookup => self.lookup().form,
                 Kind::Path => Form::Path(self.bump().text.into()),

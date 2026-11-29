@@ -179,7 +179,7 @@ fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
     w.write(
         "entry.ox",
         r#"let x = base + 1; base = 1; f = (raw: Int) => (v: Int) => raw + v; in {
-        "if".value = f(x)(20); text = "${literal}\\\"\n🦊"; min = -9223372036854775808;
+        "if".value = f(x)(20); text = "\${literal}\\\"\n🦊"; min = -9223372036854775808;
     }"#,
     );
     ok(w.cli(&["compile", "entry.ox"]));
@@ -672,4 +672,44 @@ fn single_field_attribute_sets_fit_in_bindings_and_calls() {
         assert_eq!(fmt(&actual, width), actual);
     }
     assert_eq!(fmt(wrapped_call, "120"), flat);
+}
+
+#[test]
+fn string_interpolation_preserves_scope_escapes_and_nix_context() {
+    let w = Workspace::new();
+    w.write("asset", "hello\n");
+    w.write("native.nix", "x: x");
+    let src = r#"let
+      text = "hello ${{ value = "${name}"; }.value}!";
+      name = "Ox";
+      fromNix = import ./native.nix;
+    in {
+      text = text;
+      dollars = ["\${name}", "$${name}", "\u0024${name}"];
+      block = ''
+        echo ''${HOME}
+        echo "${fromNix(name)}"
+      '';
+      path = "${./asset}";
+      drv = "${{ outPath = name; }}";
+    }"#;
+    w.write("entry.ox", src);
+    ok(w.cli(&["fmt", "--max-width", "28", "entry.ox"]));
+    ok(w.cli(&["fmt", "--max-width", "28", "--check", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(w.eval("let x=import ./entry.nix; in [x.text x.dollars x.block x.drv (builtins.hasContext x.path) (x.path == \"${./asset}\")]"),
+        json!(["hello Ox!", ["${name}", "$${name}", "$Ox"], "echo ${HOME}\necho \"Ox\"\n", "Ox", true, true]));
+    for (source, diagnostic) in [
+        (r#""${unknown}""#, "unknown variable unknown"),
+        (r#""${42}""#, "cannot interpolate Int"),
+        (r#""${true}""#, "cannot interpolate Bool"),
+        (r#""${{ outPath = 42; }}""#, "cannot interpolate"),
+        (r#""${{ __toString = true; }}""#, "cannot interpolate"),
+        (r#"let a="${a}"; in a"#, "recursive let binding"),
+        (r#""${}""#, "expected an expression"),
+        ("''unfinished", "unterminated string"),
+    ] {
+        w.write("bad.ox", source);
+        fails(w.cli(&["check", "bad.ox"]), diagnostic);
+    }
 }

@@ -99,6 +99,7 @@ pub fn run(width: usize) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let mut docs = Documents::default();
     let mut initialized = false;
+    let mut augments_syntax = false;
     let mut shutdown = false;
     while let Some(msg) = read_message(&mut input)? {
         let Some(method) = msg["method"].as_str() else {
@@ -122,6 +123,10 @@ pub fn run(width: usize) -> io::Result<()> {
             }
             "initialize" if !initialized => {
                 initialized = true;
+                augments_syntax = p
+                    .pointer("/capabilities/textDocument/semanticTokens/augmentsSyntaxTokens")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 Ok(
                     json!({"capabilities":{"textDocumentSync":{"openClose":true,"change":1},
                     "hoverProvider":true,"documentFormattingProvider":true,"positionEncoding":"utf-16",
@@ -170,7 +175,9 @@ pub fn run(width: usize) -> io::Result<()> {
             }
             "textDocument/semanticTokens/full" => {
                 match path.as_ref().and_then(|p| docs.text.get(p)) {
-                    Some(source) => Ok(json!({"data":crate::semantic::full(source)})),
+                    Some(source) => {
+                        Ok(json!({"data":crate::semantic::full(source, augments_syntax)}))
+                    }
                     None => Err((-32602, "expected an open file URI")),
                 }
             }

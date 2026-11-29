@@ -154,11 +154,21 @@ pub enum MethodAccess {
 }
 
 #[derive(Clone, Debug)]
+pub enum StringPart {
+    Text(String),
+    Expression(Expr),
+}
+
+#[derive(Clone, Debug)]
 pub enum Form {
     Unit,
     Int(i64),
     Bool(bool),
     String(String),
+    Template {
+        indented: bool,
+        parts: Vec<StringPart>,
+    },
     Path(String),
     Var(String),
     List(Vec<Expr>),

@@ -41,3 +41,4 @@
 (method_definition name: (_) @function.method)
 (method_access name: (_) @function.method)
 (call function: (method_access name: (_) @function.method.call))
+(interpolation ["${" "}"] @punctuation.special)
