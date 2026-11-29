@@ -131,7 +131,7 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             NameRole::Property => "property",
             NameRole::Variable => "variable",
             NameRole::Function => "function",
-            NameRole::PatternDelimiter => return None,
+            NameRole::PatternDelimiter | NameRole::SingleParamDelimiter => return None,
             NameRole::MethodOperator => "operator",
             NameRole::Keyword => "keyword",
             NameRole::Type => "type",

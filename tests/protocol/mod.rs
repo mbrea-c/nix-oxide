@@ -353,7 +353,7 @@ fn named_parameters_and_lookups_are_highlighted_in_unsaved_buffers() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("module.ox")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let source = "({ xs: List\n<Int>, __findFile, ... }) => { xs=xs; aspect=<kiln/amethyst>; }";
+    let source = "{ xs: List\n<Int>, __findFile, ... } => { xs=xs; aspect=<kiln/amethyst>; }";
     let mut req = vec![
         json!({"id":0,"method":"initialize"}),
         open(&uri, source),
@@ -376,4 +376,33 @@ fn named_parameters_and_lookups_are_highlighted_in_unsaved_buffers() {
         response(&frames, 2)["result"]["contents"]["value"],
         "List<Int>"
     );
+}
+
+#[test]
+fn bare_annotation_and_method_selection_have_distinct_editor_roles() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("bare.ox")).unwrap();
+    let doc = json!({"uri":uri.as_str()});
+    let source = "let inc = n:\n Int => n + 1; host = { port(self, n: Int): Int = n; }; in (host:port)(inc(41))";
+    let mut req = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, source),
+        json!({"id":1,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":doc,"position":{"line":0,"character":10}}}),
+    ];
+    req.extend(shutdown());
+    let frames = session(&w, req);
+    let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"];
+    let tokens = highlights(source, response(&frames, 1), legend);
+    assert!(tokens.contains(&("n".into(), "parameter".into())));
+    assert!(tokens.contains(&("Int".into(), "type".into())));
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|(word, kind)| word == ":" && kind == "operator")
+            .count(),
+        1
+    );
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Int");
 }

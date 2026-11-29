@@ -148,6 +148,7 @@ pub enum NameRole {
     Variable,
     Function,
     PatternDelimiter,
+    SingleParamDelimiter,
     MethodOperator,
     Keyword,
 }
@@ -161,26 +162,26 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         .into_iter()
         .filter(|t| t.kind != Kind::Comment)
         .collect();
-    // A colon is also a selector. Only a closing parenthesis followed by
-    // an arrow makes its matching opening parenthesis a lambda head.
+    // Match potential parameter-list and attribute-pattern delimiters once.
+    // Bodies and defaults can themselves contain arbitrarily nested lambdas.
     let mut opens = Vec::new();
-    let mut lambda_heads = BTreeSet::new();
+    let mut closes = vec![None; tokens.len()];
     for (i, t) in tokens.iter().enumerate() {
         match t.text {
-            "(" => opens.push(i),
-            ")" => {
+            "(" | "{" => opens.push(i),
+            ")" | "}" => {
                 if let Some(open) = opens.pop()
-                    && tokens.get(i + 1).is_some_and(|t| t.text == "=>")
+                    && matches!((tokens[open].text, t.text), ("(", ")") | ("{", "}"))
                 {
-                    lambda_heads.insert(open);
+                    closes[open] = Some(i);
                 }
             }
             _ => {}
         }
     }
     let mut p = Parser {
-        tokens,
-        lambda_heads,
+        tokens: &tokens,
+        closes: &closes,
         i: 0,
         mark,
     };
@@ -230,9 +231,9 @@ enum TypeContext {
 
 struct Parser<'a, 'm> {
     mark: &'m mut dyn FnMut(usize, NameRole),
-    tokens: Vec<Token<'a>>,
+    tokens: &'m [Token<'a>],
     i: usize,
-    lambda_heads: BTreeSet<usize>,
+    closes: &'m [Option<usize>],
 }
 impl<'a> Parser<'a, '_> {
     fn cur(&self) -> &Token<'a> {
@@ -625,34 +626,80 @@ impl<'a> Parser<'a, '_> {
             form: Form::Lookup(token.text[1..token.text.len() - 1].to_owned()),
         }
     }
+    fn is_lambda_head(&self) -> bool {
+        let next = |i: usize| self.tokens.get(i + 1).map(|t| t.text);
+        match self.cur().text {
+            "(" => self.closes[self.i].is_some_and(|end| next(end) == Some("=>")),
+            "{" => self.closes[self.i].is_some_and(|end| matches!(next(end), Some("=>" | "@"))),
+            _ if self.cur().kind == Kind::Word && !KEYWORDS.contains(&self.cur().text) => {
+                match next(self.i) {
+                    Some("=>" | "@") => true,
+                    Some(":") => {
+                        // A bound method and a typed parameter both start with
+                        // name:name. Only an annotation ending at an arrow binds
+                        // a parameter. Look ahead without emitting editor roles.
+                        let mut probe = Parser {
+                            i: self.i + 2,
+                            tokens: self.tokens,
+                            closes: self.closes,
+                            mark: &mut |_, _| {},
+                        };
+                        probe.annotation(TypeContext::Annotation).is_ok()
+                            && probe.cur().text == "=>"
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    fn lambda(&mut self) -> Result<Form> {
+        let open = self.i;
+        let grouped = self.take("(");
+        let mut params = Vec::new();
+        let mut names = BTreeSet::new();
+        loop {
+            let start = self.cur().span.start;
+            params.push((start, self.lambda_param(&mut names)?));
+            if !grouped || !self.take(",") || self.cur().text == ")" {
+                break;
+            }
+        }
+        if grouped {
+            let close = self.i;
+            self.expect(")")?;
+            if params.len() == 1 {
+                (self.mark)(self.tokens[open].span.start, NameRole::SingleParamDelimiter);
+                (self.mark)(
+                    self.tokens[close].span.start,
+                    NameRole::SingleParamDelimiter,
+                );
+                if self.tokens[close - 1].text == "," {
+                    (self.mark)(
+                        self.tokens[close - 1].span.start,
+                        NameRole::SingleParamDelimiter,
+                    );
+                }
+            }
+        }
+        self.expect("=>")?;
+        let mut body = self.expr()?;
+        for (start, param) in params.into_iter().rev() {
+            body = Expr {
+                span: start..body.span.end,
+                form: Form::Lambda(param, Box::new(body)),
+            };
+        }
+        Ok(body.form)
+    }
     fn atom(&mut self) -> Result<Expr> {
         let start = self.cur().span.start;
-        let form = if self.take("(") {
-            if self.lambda_heads.contains(&(self.i - 1)) {
-                let mut params = Vec::new();
-                let mut names = BTreeSet::new();
-                loop {
-                    let start = self.cur().span.start;
-                    params.push((start, self.lambda_param(&mut names)?));
-                    if !self.take(",") || self.cur().text == ")" {
-                        break;
-                    }
-                }
-                self.expect(")")?;
-                self.expect("=>")?;
-                let mut body = self.expr()?;
-                for (param_start, param) in params.into_iter().rev() {
-                    body = Expr {
-                        span: param_start..body.span.end,
-                        form: Form::Lambda(param, Box::new(body)),
-                    };
-                }
-                body.form
-            } else {
-                let e = self.expr()?;
-                self.expect(")")?;
-                e.form
-            }
+        let form = if self.is_lambda_head() {
+            self.lambda()?
+        } else if self.take("(") {
+            let e = self.expr()?;
+            self.expect(")")?;
+            e.form
         } else if self.take("{") {
             self.record(None)?
         } else if self.take("[") {

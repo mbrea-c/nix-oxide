@@ -1,6 +1,6 @@
 {
   description = "A reusable SSH policy";
-  outputs = (inputs) => let
+  outputs = inputs => let
     ssh = import ./ssh.ox;
   in {
     lib.ssh = ssh;

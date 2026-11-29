@@ -22,7 +22,7 @@ let
     port = 80;
     portAt(self, offset) = self.port + offset + 1000;
   };
-  describe = (s: Named & PortRange) => {
+  describe = s: Named & PortRange => {
     name = s.name;
     nextPort = s:portAt(1);
   };

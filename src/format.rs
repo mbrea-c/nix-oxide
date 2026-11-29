@@ -4,12 +4,15 @@ use std::collections::BTreeSet;
 use unicode_width::UnicodeWidthStr;
 
 pub fn format(source: &str, max_width: usize) -> Result<String> {
-    let tokens = lex(source)?;
+    let mut tokens = lex(source)?;
+    let mut single_param_delimiters = BTreeSet::new();
     let mut patterns = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
     let file = parse_tokens(tokens.clone(), &mut |offset, role| {
-        if role == NameRole::PatternDelimiter {
+        if role == NameRole::SingleParamDelimiter {
+            single_param_delimiters.insert(offset);
+        } else if role == NameRole::PatternDelimiter {
             patterns.insert(offset);
         } else if role == NameRole::MethodOperator {
             selectors.insert(offset);
@@ -17,6 +20,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             names.insert(offset);
         }
     })?;
+    tokens.retain(|t| !single_param_delimiters.contains(&t.span.start));
     let mut after_selector = false;
     let mut out = String::new();
     let mut indent = 0usize;

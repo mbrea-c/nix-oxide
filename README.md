@@ -73,7 +73,7 @@ interface Options {
   port: Int;
 }
 
-(options: Options) => {
+options: Options => {
   services.openssh.enable = options.enabled;
   services.openssh.ports = [options.port];
 }
@@ -88,17 +88,18 @@ interface Options {
 - **Values.** Use records with dotted or quoted keys, comma-separated lists,
   relative paths, integer addition, and `if … then … else …`. Strings use JSON
   escapes and literal text. Use `#` for line comments.
-- **Functions and bindings.** Write `(x: Int) => x + 1` and call it with
-  `f(41)`. Write `(x: Int, y: Int) => x + y` for a curried function.
+- **Functions and bindings.** Write `x => x` or `x: Int => x + 1` and call it with
+  `f(41)`. Parentheses around a single parameter are optional, and the formatter
+  omits them. Use parentheses for two or more positional parameters. Write `(x: Int, y: Int) => x + y` for a curried function.
   Both `f(x, y)` and `f(x)(y)` apply two arguments, and `f(x)` can be
   passed around as a partial application. The checker infers return types. An unannotated parameter has type
   `Dyn`. Names in a `let … in …` group share a scope and can be referenced
   before their definition. This version diagnoses cycles in bindings, aliases,
   and Oxide imports.
-- **Named arguments.** `({ lib, port: Int ? 22, ... }) => body` accepts a
+- **Named arguments.** `{ lib, port: Int ? 22, ... } => body` accepts a
   single attribute set. Fields are required unless they have a `?` default.
   Omit `...` to reject extra fields. Defaults are lazy and can refer to other
-  parameters. Use `(args@{ port ? 22, ... }) => body` to also bind the set
+  parameters. Use `args@{ port ? 22, ... } => body` to also bind the set
   supplied by the caller. Nix's `builtins.functionArgs` sees the field names
   and which have defaults, so module systems and `callPackage` can supply them.
   If an `outputs` pattern would shadow a name the compiler needs, such as
@@ -110,7 +111,7 @@ interface Options {
   module can therefore use its injected resolver directly:
 
   ```text
-  ({ __findFile, ... }) => {
+  { __findFile, ... } => {
     kiln.gaming.includes = [<kiln/amethyst>];
   }
   ```
@@ -146,7 +147,7 @@ interface Service extends Named, PortRange {}
 
 let
   ssh = Service { name = "ssh"; port = 22; };
-  next = (s: Named & PortRange) => s:portAt(1);
+  next = s: Named & PortRange => s:portAt(1);
 in next(ssh)
 ```
 

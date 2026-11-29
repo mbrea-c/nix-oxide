@@ -4,7 +4,7 @@ interface SshOptions {
   enabled: Bool;
 }
 
-(options: SshOptions) => {
+options: SshOptions => {
   services.openssh.enable = options.enabled;
   services.openssh.ports = [options.port];
 }

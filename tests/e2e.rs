@@ -465,7 +465,7 @@ fn patterns_and_search_paths_round_trip_through_the_formatter() {
     let short = "({__findFile,...})=>[<kiln/amethyst>]";
     assert_eq!(
         ok(w.stdin(&["fmt", "-"], short.as_bytes())),
-        "({ __findFile, ... }) => [<kiln/amethyst>]\n"
+        "{ __findFile, ... } => [<kiln/amethyst>]\n"
     );
     let src =
         "({firstArgument:List\n<List<Int>>, # typed\nsecondArgument?firstArgument,...}@args)=>args";
@@ -505,4 +505,67 @@ fn flake_outputs_remain_reflectable_when_an_input_shadows_nix_builtins() {
         w.cli(&["compile", "--check", "-o", "out/flake.nix", "flake.ox"]),
         "stale or missing",
     );
+}
+
+#[test]
+fn bare_parameters_have_the_same_application_and_nix_pattern_semantics() {
+    let w = Workspace::new();
+    w.write("map.nix", "builtins.map");
+    w.write(
+        "entry.ox",
+        r#"
+        interface A { x: Int; }
+        interface B { y: Int; }
+        let
+          map = import ./map.nix;
+          add = x: Int => y: Int => x + y;
+          both = pair: A & B => pair.x + pair.y;
+          select = r: { xs: List<Int> } => r.xs;
+          f = all@{ x, bump ? n => n + 1, ... } => bump(all.x);
+          g = { x: Int, ... }@all => all.x + x;
+          host = { port(self, n: Int): Int = 20 + n; };
+        in {
+          mapped = map(n => add(1)(n), select({ xs=[1, 2]; }));
+          typed = both({ x=19; y=23; });
+          direct = (n: Int => n + 1)(41);
+          bound = (host:port)(22);
+          method = (if true then host:port else n: Int => n)(2);
+          defaults = f({ x=41; });
+          aliases = g({ x=21; });
+          f = f;
+        }"#,
+    );
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(w.eval("let e=import ./entry.nix; in [e.mapped e.typed e.direct e.bound e.method e.defaults e.aliases (builtins.functionArgs e.f)]"),
+        json!([[2,3],42,42,42,22,42,42,{"x":false,"bump":true}]));
+    w.write("bad.ox", "(port: Int => port)(true)");
+    fails(w.cli(&["check", "bad.ox"]), "expected Int, found Bool");
+    w.write("bad.ox", "x, y => x + y");
+    fails(w.cli(&["check", "bad.ox"]), "expected end of file");
+}
+
+#[test]
+fn formatting_only_removes_single_parameter_list_delimiters() {
+    let w = Workspace::new();
+    let fmt = |s: &str| ok(w.stdin(&["fmt", "-"], s.as_bytes()));
+    for (input, expected) in [
+        ("((x,)=>x)(1)", "(x => x)(1)"),
+        ("map((x:T)=>x:f(1),xs)", "map(x: T => x:f(1), xs)"),
+        ("({ x, ... }@args,) => args.x", "{ x, ... }@args => args.x"),
+        ("(x,y)=>(z)=>x+y+z", "(x, y) => z => x + y + z"),
+        ("(obj:method)(1)", "(obj:method)(1)"),
+    ] {
+        let formatted = fmt(input);
+        assert_eq!(formatted, format!("{expected}\n"));
+        assert_eq!(fmt(&formatted), formatted);
+    }
+    let commented = "( # before\n x: Int # type\n , # trailing\n ) # head\n => x";
+    let formatted = fmt(commented);
+    assert_eq!(fmt(&formatted), formatted);
+    for comment in ["# before", "# type", "# trailing", "# head"] {
+        assert!(formatted.contains(comment));
+    }
+    assert!(!formatted.contains(['(', ')', ',']));
+    w.write("comments.ox", &formatted);
+    ok(w.cli(&["check", "comments.ox"]));
 }
