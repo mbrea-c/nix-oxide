@@ -273,6 +273,31 @@ Use `K` over an expression to see its type and `:lua vim.lsp.buf.format()` to
 format the current buffer.
 [Neovim LSP documentation](https://neovim.io/doc/user/lsp/)
 
+### Tree-sitter in Neovim
+
+The flake exports `packages.${system}.tree-sitter-ox`, a parser with highlight
+and fold queries. The parser name is `ox` and the Neovim filetype is
+`nix-oxide`. In a Nixvim module with the `nix-oxide` flake input in scope:
+
+```nix
+{ config, pkgs, ... }:
+{
+  filetype.extension.ox = "nix-oxide";
+  plugins.treesitter = {
+    enable = true;
+    grammarPackages = config.plugins.treesitter.package.allGrammars ++ [
+      inputs.nix-oxide.packages.${pkgs.stdenv.hostPlatform.system}.tree-sitter-ox
+    ];
+    languageRegister.ox = "nix-oxide";
+    highlight.enable = true;
+  };
+}
+```
+
+Open an `.ox` file and run `:InspectTree` to browse the syntax tree or
+`:Inspect` to see the captures under the cursor. Highlighting works as soon
+as the file opens, including while the language server starts.
+
 ## Testing
 
 ```sh
@@ -280,6 +305,10 @@ cargo test --locked
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
+
+`nix flake check` also runs the Tree-sitter corpus and loads the packaged grammar
+and queries in headless Neovim. For grammar development, run `tree-sitter generate`
+and `tree-sitter test` in `tree-sitter-ox/` from the dev shell.
 
 The end-to-end suite requires `nix` with flakes support and `nix-instantiate` on
 your path. It launches the binary, evaluates generated files with Nix, exercises

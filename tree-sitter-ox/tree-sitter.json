@@ -1,0 +1,20 @@
+{
+  "grammars": [
+    {
+      "name": "ox",
+      "camelcase": "Ox",
+      "scope": "source.ox",
+      "file-types": [
+        "ox"
+      ],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "description": "Ox configuration language",
+    "links": {
+      "repository": "https://github.com/mbrea-c/nix-oxide"
+    }
+  }
+}

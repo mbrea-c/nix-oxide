@@ -1,0 +1,251 @@
+========================
+Declarations, defaults and method bodies
+========================
+
+type Rows = List<List<Int>>;
+interface Host extends A, B {
+  port: Int;
+  bump(self, by: Int,): Int = self.port + by;
+  enabled(self): Bool;
+}
+Host { port = 22; }
+
+---
+
+(source_file
+  (type_alias
+    (identifier)
+    (list_type
+      (list_type
+        (type_name
+          (identifier)))))
+  (interface_declaration
+    (identifier)
+    (type_name
+      (identifier))
+    (type_name
+      (identifier))
+    (interface_field
+      (identifier)
+      (type_name
+        (identifier)))
+    (interface_method
+      (identifier)
+      (method_parameters
+        (parameter
+          (identifier)
+          (type_name
+            (identifier))))
+      (type_name
+        (identifier))
+      (addition
+        (selection
+          (identifier)
+          (identifier))
+        (identifier)))
+    (interface_method
+      (identifier)
+      (method_parameters)
+      (type_name
+        (identifier))))
+  (constructor
+    (identifier)
+    (attribute_set
+      (attribute
+        (attribute_path
+          (identifier))
+        (integer)))))
+
+========================
+Bound and unbound methods versus an annotated lambda
+========================
+
+[host:portAt(2), host::portAt, host.f(2), host: Host => host:portAt(2)]
+
+---
+
+(source_file
+  (list
+    (call
+      (method_access
+        (identifier)
+        (identifier))
+      (arguments
+        (integer)))
+    (method_access
+      (identifier)
+      (identifier))
+    (call
+      (selection
+        (identifier)
+        (identifier))
+      (arguments
+        (integer)))
+    (lambda
+      (parameter
+        (identifier)
+        (type_name
+          (identifier)))
+      (call
+        (method_access
+          (identifier)
+          (identifier))
+        (arguments
+          (integer))))))
+
+========================
+Named patterns, aliases, defaults and single parameter lambdas
+========================
+
+(args@{ port: Int ? 22, ... }, { host }@cfg, f,) => f(cfg.host, port)
+
+---
+
+(source_file
+  (lambda
+    (parameters
+      (pattern_parameter
+        (identifier)
+        (pattern
+          (pattern_field
+            (parameter
+              (identifier)
+              (type_name
+                (identifier)))
+            (integer))))
+      (pattern_parameter
+        (pattern
+          (pattern_field
+            (parameter
+              (identifier))))
+        (identifier))
+      (parameter
+        (identifier)))
+    (call
+      (identifier)
+      (arguments
+        (selection
+          (identifier)
+          (identifier))
+        (identifier)))))
+
+========================
+Let, conditionals, imports and contextual attribute names
+========================
+
+let load = x => import ./settings.nix; in if true then {
+  type.if = load(<kiln/host>);
+  "quoted key" = "a\n";
+} else { in = -1; }
+
+---
+
+(source_file
+  (let_expression
+    (binding
+      (identifier)
+      (lambda
+        (parameter
+          (identifier))
+        (import_expression
+          (path))))
+    (if_expression
+      (boolean)
+      (attribute_set
+        (attribute
+          (attribute_path
+            (identifier)
+            (identifier))
+          (call
+            (identifier)
+            (arguments
+              (lookup_path))))
+        (attribute
+          (attribute_path
+            (string))
+          (string
+            (escape_sequence))))
+      (attribute_set
+        (attribute
+          (attribute_path
+            (identifier))
+          (integer))))))
+
+========================
+Method definitions, casts and structural annotations
+========================
+
+{ port(self, n): Int = (self as { base: Int, }).base + n; }
+
+---
+
+(source_file
+  (attribute_set
+    (method_definition
+      (identifier)
+      (method_parameters
+        (parameter
+          (identifier)))
+      (type_name
+        (identifier))
+      (addition
+        (selection
+          (parenthesized_expression
+            (cast
+              (identifier)
+              (record_type
+                (type_field
+                  (identifier)
+                  (type_name
+                    (identifier))))))
+          (identifier))
+        (identifier)))))
+
+========================
+Precedence of lambda bodies and chained postfix operations
+========================
+
+(x => x + x)(1) + factory().child:f(2) as Int
+
+---
+
+(source_file
+  (addition
+    (call
+      (parenthesized_expression
+        (lambda
+          (parameter
+            (identifier))
+          (addition
+            (identifier)
+            (identifier))))
+      (arguments
+        (integer)))
+    (cast
+      (call
+        (method_access
+          (selection
+            (call
+              (identifier)
+              (arguments))
+            (identifier))
+          (identifier))
+        (arguments
+          (integer)))
+      (type_name
+        (identifier)))))
+
+========================
+Incremental recovery at an incomplete field
+========================
+
+{ host = ; }
+
+---
+
+(source_file
+  (attribute_set
+    (attribute
+      (attribute_path
+        (identifier))
+      (MISSING identifier))))

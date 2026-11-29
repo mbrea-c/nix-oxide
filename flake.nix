@@ -31,14 +31,40 @@
         in {
           default = package;
           nix-oxide = package;
+          tree-sitter-ox = pkgs.tree-sitter.buildGrammar {
+            language = "ox";
+            inherit (manifest) version;
+            src = ./tree-sitter-ox;
+            generate = true;
+            doCheck = true;
+            checkPhase = ''
+              runHook preCheck
+              export XDG_CACHE_HOME="$TMPDIR/cache"
+              tree-sitter test
+              runHook postCheck
+            '';
+          };
         });
 
-      checks = forSystems (system: { inherit (self.packages.${system}) nix-oxide; });
+      checks = forSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          packages = self.packages.${system};
+          grammarPlugin = pkgs.neovimUtils.grammarToPlugin packages.tree-sitter-ox;
+        in {
+          inherit (packages) nix-oxide tree-sitter-ox;
+          neovim-ox = pkgs.runCommand "check-neovim-ox" { } ''
+            export HOME="$TMPDIR"
+            ${pkgs.neovim-unwrapped}/bin/nvim --headless -u NONE \
+              -l ${./tree-sitter-ox/test/neovim.lua} ${grammarPlugin} ${./examples}
+            touch "$out"
+          '';
+        });
 
       devShells = forSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system}; in {
           default = pkgs.mkShell {
-            packages = with pkgs; [ cargo rustc rustfmt clippy nix ];
+            packages = with pkgs; [ cargo rustc rustfmt clippy nix nodejs tree-sitter ];
           };
         });
     };

@@ -1,0 +1,9 @@
+[
+  (interface_declaration)
+  (attribute_set)
+  (list)
+  (let_expression)
+  (arguments)
+  (parameters)
+  (pattern)
+] @fold

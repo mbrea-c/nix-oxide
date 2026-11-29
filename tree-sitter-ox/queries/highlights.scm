@@ -1,0 +1,43 @@
+(comment) @comment
+(identifier) @variable
+(integer) @number
+(boolean) @boolean
+(string) @string
+(escape_sequence) @string.escape
+[(path) (lookup_path)] @string.special.path
+
+["type" "interface" "extends"] @keyword.type
+["let" "in" "as"] @keyword
+["if" "then" "else"] @keyword.conditional
+"import" @keyword.import
+["=" "=>" "+" "&" "?" "@"] @operator
+["(" ")" "[" "]" "{" "}" "<" ">"] @punctuation.bracket
+["." "," ";" ":"] @punctuation.delimiter
+"..." @punctuation.special
+(method_access [":" "::"] @operator)
+
+(type_alias name: (identifier) @type.definition)
+(interface_declaration name: (identifier) @type.definition)
+(constructor type: (identifier) @type)
+(type_name) @type
+((type_name) @type.builtin
+  (#any-of? @type.builtin "Bool" "Int" "String" "Path" "Dyn" "Self"))
+"List" @type.builtin
+
+(attribute_path (_) @property)
+(type_field name: (_) @property)
+(interface_field name: (_) @property)
+(selection name: (_) @property)
+(parameter name: (identifier) @variable.parameter)
+(pattern_parameter alias: (identifier) @variable.parameter)
+(method_parameters "self" @variable.parameter.builtin)
+((identifier) @variable.builtin (#eq? @variable.builtin "self"))
+
+(binding name: (identifier) @function value: (lambda))
+(attribute (attribute_path (_) @function .) value: (lambda))
+(call function: (identifier) @function.call)
+(call function: (selection name: (_) @function.call))
+(interface_method name: (_) @function.method)
+(method_definition name: (_) @function.method)
+(method_access name: (_) @function.method)
+(call function: (method_access name: (_) @function.method.call))
