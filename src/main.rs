@@ -61,7 +61,7 @@ enum Command {
 #[derive(clap::Args)]
 struct Layout {
     /// Maximum display columns per formatted line
-    #[arg(long, default_value = "100")]
+    #[arg(long, default_value = "120")]
     max_width: NonZeroUsize,
 }
 

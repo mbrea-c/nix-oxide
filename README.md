@@ -130,7 +130,7 @@ Associate `*.ox` with the language ID `nix-oxide` and configure a stdio language
 server with the command `["ox", "lsp"]`. The server provides semantic
 highlighting, publishes parse and type diagnostics, shows inferred expression
 types on hover, and supports document formatting. It checks unsaved buffers,
-including imports open in the same editor. Both formatters default to 100
+including imports open in the same editor. Both formatters default to 120
 display columns. For 80 columns, use `ox fmt --max-width 80` and set the
 server command to `["ox", "lsp", "--max-width", "80"]`. A wrapped parameter
 or argument list puts each item on its own line. A single token, such as a
