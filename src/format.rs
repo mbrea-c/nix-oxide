@@ -5,13 +5,13 @@ use unicode_width::UnicodeWidthStr;
 
 pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut tokens = lex(source)?;
-    let mut single_param_delimiters = BTreeSet::new();
+    let mut optional_delimiters = BTreeSet::new();
     let mut patterns = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
     let file = parse_tokens(tokens.clone(), &mut |offset, role| {
-        if role == NameRole::SingleParamDelimiter {
-            single_param_delimiters.insert(offset);
+        if role == NameRole::OptionalDelimiter {
+            optional_delimiters.insert(offset);
         } else if role == NameRole::PatternDelimiter {
             patterns.insert(offset);
         } else if role == NameRole::MethodOperator {
@@ -20,16 +20,14 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             names.insert(offset);
         }
     })?;
-    tokens.retain(|t| !single_param_delimiters.contains(&t.span.start));
-    let mut after_selector = false;
+    tokens.retain(|t| !optional_delimiters.contains(&t.span.start));
+    let mut previous: Option<&Token> = None;
     let mut out = String::new();
     let mut indent = 0usize;
     let mut newline = false;
     let mut between_items = false;
-    let mut prev = "";
-    let mut prev_kind = Kind::Eof;
     let mut end = 0;
-    let lists = comma_groups(&tokens, &patterns);
+    let sizes = comma_groups(&tokens, &patterns, &selectors, &names);
     let mut groups = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         if t.kind == Kind::Eof {
@@ -61,8 +59,9 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             .find(|t| t.kind != Kind::Comment)
             .map(|t| t.text)
             .unwrap_or("");
+        let prev = previous.map_or("", |p| p.text);
         let is_keyword = !names.contains(&t.span.start)
-            && !after_selector
+            && !previous.is_some_and(|p| selectors.contains(&p.span.start))
             && prev != "."
             && !matches!(next, "=" | "." | ":");
         let pattern_brace = patterns.contains(&t.span.start);
@@ -80,13 +79,11 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             start_line(&mut out, indent)
         } else if !out.is_empty()
             && !empty_braces
-            && !after_selector
-            && !selectors.contains(&t.span.start)
-            && (needs_space(prev, s) || (prev_kind == Kind::Path && s == "."))
+            && previous.is_some_and(|p| space_between(p, t, &selectors))
         {
             out.push(' ')
         }
-        let vertical = lists[i].is_some_and(|flat| {
+        let vertical = sizes[i].is_some_and(|flat| {
             let column = out.rsplit('\n').next().unwrap_or("").width();
             flat.saturating_add(column) > max_width
         });
@@ -118,13 +115,16 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             "," if groups.last() == Some(&true) => newline = true,
             _ => {}
         }
+        // The next closing bracket belongs to the current list, even when
+        // this token just closed a nested group. Emit the comma before comments.
+        if next == "]" && s != "[" && groups.last() == Some(&true) {
+            out.push(',');
+        }
         if file.declaration_ends.binary_search(&t.span.end).is_ok() {
             newline = true;
             between_items = true;
         }
-        after_selector = selectors.contains(&t.span.start);
-        prev = s;
-        prev_kind = t.kind;
+        previous = Some(t);
         end = t.span.end;
     }
     out.push('\n');
@@ -134,14 +134,19 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
 // Measure each comma-delimited group once. A comment or a nonempty record
 // forces the enclosing list to span lines. Its direct items then share a
 // single indentation level, including parameters with nested type annotations.
-fn comma_groups(tokens: &[Token<'_>], patterns: &BTreeSet<usize>) -> Vec<Option<usize>> {
+fn comma_groups(
+    tokens: &[Token<'_>],
+    patterns: &BTreeSet<usize>,
+    selectors: &BTreeSet<usize>,
+    names: &BTreeSet<usize>,
+) -> Vec<Option<usize>> {
     let mut sizes = vec![None; tokens.len()];
     let mut stack = Vec::new();
     let mut width = 0usize;
     let mut hard_breaks = 0usize;
     let mut prev = "";
     for (i, t) in tokens.iter().enumerate() {
-        width += usize::from(i > 0 && needs_space(prev, t.text));
+        width += usize::from(i > 0 && space_between(&tokens[i - 1], t, selectors));
         let start = width;
         width += t.text.width();
         match t.text {
@@ -153,7 +158,9 @@ fn comma_groups(tokens: &[Token<'_>], patterns: &BTreeSet<usize>) -> Vec<Option<
             }
             ")" | "]" | "}" | ">" => {
                 if let Some((open, start, breaks, comma)) = stack.pop()
-                    && ((comma && matches!(t.text, ")" | "]")) || patterns.contains(&t.span.start))
+                    && ((t.text == "]" && prev != "[")
+                        || (comma && t.text == ")")
+                        || patterns.contains(&t.span.start))
                 {
                     sizes[open] = Some(if breaks == hard_breaks {
                         width - start
@@ -166,6 +173,7 @@ fn comma_groups(tokens: &[Token<'_>], patterns: &BTreeSet<usize>) -> Vec<Option<
         }
         if t.kind == Kind::Comment
             || t.text == ";"
+            || (t.text == "let" && !names.contains(&t.span.start))
             || (prev == "{" && t.text != "}" && !patterns.contains(&tokens[i - 1].span.start))
         {
             hard_breaks += 1;
@@ -208,9 +216,35 @@ fn wrap(source: &str, max_width: usize) -> Result<String> {
     Ok(out)
 }
 
+// Lists that fit on one line in the first pass stay together when a prefix
+// or suffix later forces the surrounding expression to wrap.
+fn wrap_tokens(code: &str, width: usize) -> Result<Vec<Token<'_>>> {
+    let mut units: Vec<Token<'_>> = Vec::new();
+    let mut opens = Vec::new();
+    for t in lex(code)? {
+        if t.kind == Kind::Eof {
+            break;
+        }
+        match t.text {
+            "[" if width >= 2 => opens.push(units.len()),
+            "]" => {
+                if let Some(open) = opens.pop() {
+                    units.truncate(open + 1);
+                    let list = &mut units[open];
+                    list.span.end = t.span.end;
+                    list.text = &code[list.span.clone()];
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        units.push(t);
+    }
+    Ok(units)
+}
+
 fn wrap_line(out: &mut String, code: &str, base: usize, width: usize) -> Result<usize> {
-    let mut tokens = lex(code)?;
-    tokens.pop(); // EOF
+    let tokens = wrap_tokens(code, width)?;
     let mut depths = Vec::with_capacity(tokens.len());
     let mut columns = Vec::with_capacity(tokens.len());
     let mut column = 0;
@@ -241,12 +275,20 @@ fn wrap_line(out: &mut String, code: &str, base: usize, width: usize) -> Result<
             2 * depths[start].max(1)
         };
         // Reserve room for the first token even at very narrow widths.
-        let indent = (base + extra).min(width.saturating_sub(first.text.width()));
+        let comma_follows = tokens.get(start + 1).is_some_and(|t| t.text == ",");
+        let first_width = first.text.width() + usize::from(comma_follows);
+        let indent = (base + extra).min(width.saturating_sub(first_width));
         let available = width - indent;
         let limit = columns[start].start.saturating_add(available);
         let fit = columns
             .partition_point(|span| span.end <= limit)
             .max(start + 1);
+        // Keep a comma with its item when they can fit together on a fresh line.
+        let fit = if fit > start + 1 && tokens.get(fit).is_some_and(|t| t.text == ",") {
+            fit - 1
+        } else {
+            fit
+        };
         let end = if fit == tokens.len() {
             fit
         } else {
@@ -295,11 +337,18 @@ fn start_line(out: &mut String, indent: usize) {
         out.push_str("  ")
     }
 }
+fn space_between(prev: &Token, cur: &Token, selectors: &BTreeSet<usize>) -> bool {
+    !selectors.contains(&prev.span.start)
+        && !selectors.contains(&cur.span.start)
+        && (needs_space(prev.text, cur.text) || (prev.kind == Kind::Path && cur.text == "."))
+}
 fn needs_space(prev: &str, cur: &str) -> bool {
-    if matches!(
-        cur,
-        "@" | "." | "::" | "," | ";" | ":" | ")" | "]" | ">" | "<"
-    ) || matches!(prev, "@" | "." | "::" | "(" | "[" | "<")
+    if (prev == "{" && cur == "}")
+        || matches!(
+            cur,
+            "@" | "." | "::" | "," | ";" | ":" | ")" | "]" | ">" | "<"
+        )
+        || matches!(prev, "@" | "." | "::" | "(" | "[" | "<")
     {
         return false;
     }

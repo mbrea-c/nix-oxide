@@ -148,7 +148,7 @@ pub enum NameRole {
     Variable,
     Function,
     PatternDelimiter,
-    SingleParamDelimiter,
+    OptionalDelimiter,
     MethodOperator,
     Keyword,
 }
@@ -669,15 +669,12 @@ impl<'a> Parser<'a, '_> {
             let close = self.i;
             self.expect(")")?;
             if params.len() == 1 {
-                (self.mark)(self.tokens[open].span.start, NameRole::SingleParamDelimiter);
-                (self.mark)(
-                    self.tokens[close].span.start,
-                    NameRole::SingleParamDelimiter,
-                );
+                (self.mark)(self.tokens[open].span.start, NameRole::OptionalDelimiter);
+                (self.mark)(self.tokens[close].span.start, NameRole::OptionalDelimiter);
                 if self.tokens[close - 1].text == "," {
                     (self.mark)(
                         self.tokens[close - 1].span.start,
-                        NameRole::SingleParamDelimiter,
+                        NameRole::OptionalDelimiter,
                     );
                 }
             }
@@ -709,6 +706,12 @@ impl<'a> Parser<'a, '_> {
                 if !self.take(",") {
                     self.expect("]")?;
                     break;
+                }
+                if self.cur().text == "]" {
+                    (self.mark)(
+                        self.tokens[self.i - 1].span.start,
+                        NameRole::OptionalDelimiter,
+                    );
                 }
             }
             Form::List(items)

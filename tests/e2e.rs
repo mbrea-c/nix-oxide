@@ -569,3 +569,49 @@ fn formatting_only_removes_single_parameter_list_delimiters() {
     w.write("comments.ox", &formatted);
     ok(w.cli(&["check", "comments.ox"]));
 }
+
+#[test]
+fn list_trailing_commas_follow_the_printed_layout() {
+    let w = Workspace::new();
+    let fmt =
+        |src: &str, width: &str| ok(w.stdin(&["fmt", "--max-width", width, "-"], src.as_bytes()));
+    for src in ["[1,2]", "[1, 2,]", "[\n  1,\n  2,\n]"] {
+        let inline = fmt(src, "6");
+        let vertical = fmt(src, "5");
+        assert_eq!(inline, "[1, 2]\n");
+        assert_eq!(vertical, "[\n  1,\n  2,\n]\n");
+        assert_eq!(fmt(&vertical, "6"), inline);
+        assert_eq!(fmt(&inline, "5"), vertical);
+        w.write("list.ox", src);
+        ok(w.cli(&["compile", "list.ox"]));
+        assert_eq!(w.eval("import ./list.nix"), json!([1, 2]));
+    }
+    for (src, width, expected) in [
+        ("[]", "6", "[]\n"),
+        ("[]", "1", "[\n]\n"),
+        ("[ # empty\n]", "20", "[ # empty\n]\n"),
+        ("[1,]", "3", "[1]\n"),
+        ("[{},]", "4", "[{}]\n"),
+        ("[f({})]", "7", "[f({})]\n"),
+        ("[12345678]", "9", "[\n12345678,\n]\n"),
+        ("[[1,2,],[3,4,]]", "11", "[\n  [1, 2],\n  [3, 4],\n]\n"),
+        (
+            "[1, # first\n2 # last\n,]",
+            "20",
+            "[\n  1, # first\n  2, # last\n]\n",
+        ),
+        ("[{ k=1; }]", "80", "[\n  {\n    k = 1;\n  },\n]\n"),
+        ("[obj:f,]", "7", "[obj:f]\n"),
+        (
+            "[1,2]+reallylongname",
+            "14",
+            "[1, 2]\n  +\nreallylongname\n",
+        ),
+        ("f([1,2,],)", "80", "f([1, 2],)\n"),
+        ("(x, y,) => [x,y,]", "80", "(x, y,) => [x, y]\n"),
+    ] {
+        let actual = fmt(src, width);
+        assert_eq!(actual, expected, "{src}");
+        assert_eq!(fmt(&actual, width), actual, "{src}");
+    }
+}

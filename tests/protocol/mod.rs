@@ -406,3 +406,20 @@ fn bare_annotation_and_method_selection_have_distinct_editor_roles() {
     );
     assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Int");
 }
+
+#[test]
+fn lsp_formats_list_trailing_commas_at_its_configured_width() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("lists.ox")).unwrap();
+    let mut req = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, "{ short=[1,]; long=[111,222,333]; }"),
+        json!({"id":1,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri.as_str()},"options":{}}}),
+    ];
+    req.extend(shutdown());
+    let frames = session_with(&w, &["lsp", "--max-width", "19"], req);
+    assert_eq!(
+        response(&frames, 1)["result"][0]["newText"],
+        "{\n  short = [1];\n  long = [\n    111,\n    222,\n    333,\n  ];\n}\n"
+    );
+}
