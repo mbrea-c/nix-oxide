@@ -1,5 +1,5 @@
 use crate::parser::{self, Kind, NameRole, Token};
-use crate::syntax::{Expr, Form};
+use crate::syntax::{Expr, Form, Method};
 use std::collections::BTreeMap;
 
 pub const LEGEND: &[&str] = &[
@@ -67,8 +67,12 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 resolve(item, env, roles, false);
             }
         }
-        Form::Record(fields) => {
-            for (_, value) in fields {
+        Form::Method(base, _, _) => resolve(base, env, roles, false),
+        Form::Record(record) => {
+            for method in &record.methods {
+                resolve_method(method, env, roles);
+            }
+            for (_, value) in &record.fields {
                 resolve(value, env, roles, false);
             }
         }
@@ -82,7 +86,23 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
             resolve(b, env, roles, false);
         }
         Form::Cast(value, _) => resolve(value, env, roles, false),
-        Form::Int(_) | Form::String(_) | Form::Bool(_) | Form::Path(_) | Form::Import(_) => {}
+        Form::Unit
+        | Form::Int(_)
+        | Form::String(_)
+        | Form::Bool(_)
+        | Form::Path(_)
+        | Form::Import(_) => {}
+    }
+}
+
+fn resolve_method<'a>(method: &'a Method, env: &BTreeMap<&'a str, NameRole>, roles: &mut Roles) {
+    if let Some(body) = &method.body {
+        let mut local = env.clone();
+        local.insert("self", NameRole::Parameter);
+        for param in &method.params {
+            local.insert(&param.key.name, NameRole::Parameter);
+        }
+        resolve(body, &local, roles, false);
     }
 }
 
@@ -93,6 +113,8 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             NameRole::Property => "property",
             NameRole::Variable => "variable",
             NameRole::Function => "function",
+            NameRole::MethodOperator => "operator",
+            NameRole::Keyword => "keyword",
             NameRole::Type => "type",
         });
     }
@@ -108,7 +130,7 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
         Kind::String | Kind::Path => "string",
         Kind::Number => "number",
         Kind::Comment => "comment",
-        Kind::Symbol if matches!(t.text, "=" | "=>" | "+") => "operator",
+        Kind::Symbol if matches!(t.text, "=" | "=>" | "+" | "&" | "::") => "operator",
         _ => return None,
     })
 }
@@ -162,6 +184,11 @@ pub fn full(source: &str) -> Vec<usize> {
         roles.insert(start, role);
     });
     if let Ok(file) = file {
+        for interface in file.interfaces.values() {
+            for method in &interface.methods {
+                resolve_method(method, &BTreeMap::new(), &mut roles);
+            }
+        }
         resolve(&file.body, &BTreeMap::new(), &mut roles, false);
     }
 

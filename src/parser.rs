@@ -82,10 +82,10 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                     return Some(Err(Error::at(start..pos, "unterminated string")));
                 }
                 Kind::String
-            } else if remaining.starts_with("=>") {
+            } else if remaining.starts_with("=>") || remaining.starts_with("::") {
                 pos += 1;
                 Kind::Symbol
-            } else if b"{}()[]=.:,;<>+".contains(&c) {
+            } else if b"{}()[]=.:,;<>+&".contains(&c) {
                 Kind::Symbol
             } else {
                 pos = start + remaining.chars().next().unwrap().len_utf8();
@@ -127,6 +127,8 @@ pub enum NameRole {
     Parameter,
     Variable,
     Function,
+    MethodOperator,
+    Keyword,
 }
 
 pub fn parse(source: &str) -> Result<File> {
@@ -134,33 +136,76 @@ pub fn parse(source: &str) -> Result<File> {
 }
 
 pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole)) -> Result<File> {
-    let tokens = tokens
+    let tokens: Vec<_> = tokens
         .into_iter()
         .filter(|t| t.kind != Kind::Comment)
         .collect();
-    let mut p = Parser { tokens, i: 0, mark };
-    let mut aliases = BTreeMap::new();
-    while p.take("type") {
-        let span = p.cur().span.clone();
-        let name = p.name(NameRole::Type)?;
-        p.expect("=")?;
-        let value = p.annotation()?;
-        if BUILTIN_TYPES.contains(&name.as_str()) || aliases.insert(name.clone(), value).is_some() {
-            return Err(Error::at(span, format!("duplicate type {name}")));
+    // A colon is also a selector. Only a closing parenthesis followed by
+    // an arrow makes its matching opening parenthesis a lambda head.
+    let mut opens = Vec::new();
+    let mut lambda_heads = BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        match t.text {
+            "(" => opens.push(i),
+            ")" => {
+                if let Some(open) = opens.pop()
+                    && tokens.get(i + 1).is_some_and(|t| t.text == "=>")
+                {
+                    lambda_heads.insert(open);
+                }
+            }
+            _ => {}
         }
-        p.expect(";")?;
+    }
+    let mut p = Parser {
+        tokens,
+        lambda_heads,
+        i: 0,
+        mark,
+    };
+    let mut aliases = BTreeMap::new();
+    let mut interfaces = BTreeMap::new();
+    let mut declaration_ends = Vec::new();
+    while p.cur().text == "type"
+        || (p.cur().text == "interface"
+            && p.tokens.get(p.i + 1).is_some_and(|t| t.kind == Kind::Word))
+    {
+        let keyword = p.bump();
+        (p.mark)(keyword.span.start, NameRole::Keyword);
+        let key = p.named_key(NameRole::Type)?;
+        let name = key.name.clone();
+        if BUILTIN_TYPES.contains(&name.as_str())
+            || aliases.contains_key(&name)
+            || interfaces.contains_key(&name)
+        {
+            return Err(Error::at(key.span, format!("duplicate type {name}")));
+        }
+        if keyword.text == "type" {
+            p.expect("=")?;
+            aliases.insert(name, p.annotation()?);
+            p.expect(";")?;
+        } else {
+            interfaces.insert(name, p.interface(key)?);
+        }
+        declaration_ends.push(p.tokens[p.i - 1].span.end);
     }
     let body = p.expr()?;
     if p.cur().kind != Kind::Eof {
         return Err(p.error("expected end of file"));
     }
-    Ok(File { aliases, body })
+    Ok(File {
+        aliases,
+        interfaces,
+        declaration_ends,
+        body,
+    })
 }
 
 struct Parser<'a, 'm> {
     mark: &'m mut dyn FnMut(usize, NameRole),
     tokens: Vec<Token<'a>>,
     i: usize,
+    lambda_heads: BTreeSet<usize>,
 }
 impl<'a> Parser<'a, '_> {
     fn cur(&self) -> &Token<'a> {
@@ -207,7 +252,116 @@ impl<'a> Parser<'a, '_> {
         (self.mark)(span.start, NameRole::Property);
         Ok(AttributeKey { name: key, span })
     }
+    fn named_key(&mut self, role: NameRole) -> Result<AttributeKey> {
+        let span = self.cur().span.clone();
+        Ok(AttributeKey {
+            name: self.name(role)?,
+            span,
+        })
+    }
+    fn interface(&mut self, key: AttributeKey) -> Result<Interface> {
+        let mut parents = Vec::new();
+        if self.cur().text == "extends" {
+            let token = self.bump();
+            (self.mark)(token.span.start, NameRole::Keyword);
+            loop {
+                parents.push(self.named_key(NameRole::Type)?);
+                if !self.take(",") {
+                    break;
+                }
+            }
+        }
+        self.expect("{")?;
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut names = BTreeSet::new();
+        while !self.take("}") {
+            let member = self.key()?;
+            let method = self.cur().text == "(";
+            if member.name == "__methods" || !names.insert((method, member.name.clone())) {
+                return Err(Error::at(
+                    member.span,
+                    format!("reserved or duplicate interface member {}", member.name),
+                ));
+            }
+            if method {
+                methods.push(self.method(member, true)?);
+            } else {
+                self.expect(":")?;
+                fields.push((member, self.annotation()?));
+            }
+            self.expect(";")?;
+        }
+        Ok(Interface {
+            key,
+            parents,
+            fields,
+            methods,
+        })
+    }
+    fn method(&mut self, key: AttributeKey, declaration: bool) -> Result<Method> {
+        (self.mark)(key.span.start, NameRole::Function);
+        self.expect("(")?;
+        let receiver = self.cur().span.clone();
+        self.expect("self")?;
+        (self.mark)(receiver.start, NameRole::Parameter);
+        let mut params = Vec::new();
+        let mut names = BTreeSet::from([String::from("self")]);
+        while self.take(",") && self.cur().text != ")" {
+            let key = self.named_key(NameRole::Parameter)?;
+            if !names.insert(key.name.clone()) {
+                return Err(Error::at(
+                    key.span,
+                    format!("duplicate parameter {}", key.name),
+                ));
+            }
+            let annotation = if self.take(":") {
+                Some(self.annotation()?)
+            } else {
+                None
+            };
+            params.push(Parameter { key, annotation });
+        }
+        self.expect(")")?;
+        let result = if declaration || self.cur().text == ":" {
+            self.expect(":")?;
+            Some(self.annotation()?)
+        } else {
+            None
+        };
+        let body = if !declaration || self.cur().text == "=" {
+            self.expect("=")?;
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(Method {
+            key,
+            receiver,
+            params,
+            result,
+            body,
+        })
+    }
     fn annotation(&mut self) -> Result<Annotation> {
+        let first = self.type_atom()?;
+        if !self.take("&") {
+            return Ok(first);
+        }
+        let start = first.span.start;
+        let mut parts = vec![first];
+        loop {
+            parts.push(self.type_atom()?);
+            if !self.take("&") {
+                break;
+            }
+        }
+        Ok(Annotation {
+            span: start..self.tokens[self.i - 1].span.end,
+            form: TypeForm::Intersection(parts),
+        })
+    }
+    fn type_atom(&mut self) -> Result<Annotation> {
         let start = self.cur().span.start;
         let form = if self.take("{") {
             let mut fields = BTreeMap::new();
@@ -255,9 +409,30 @@ impl<'a> Parser<'a, '_> {
             let start = e.span.start;
             let form = if self.take(".") {
                 Form::Select(Box::new(e), self.key()?)
+            } else if matches!(self.cur().text, ":" | "::") {
+                let token = self.bump();
+                (self.mark)(token.span.start, NameRole::MethodOperator);
+                let key = self.key()?;
+                (self.mark)(key.span.start, NameRole::Function);
+                Form::Method(
+                    Box::new(e),
+                    key,
+                    if token.text == "::" {
+                        MethodAccess::Unbound
+                    } else {
+                        MethodAccess::Bound
+                    },
+                )
             } else if self.take("(") {
                 loop {
-                    let arg = self.expr()?;
+                    let arg = if self.cur().text == ")" {
+                        Expr {
+                            span: self.cur().span.clone(),
+                            form: Form::Unit,
+                        }
+                    } else {
+                        self.expr()?
+                    };
                     e = Expr {
                         span: start..arg.span.end,
                         form: Form::Call(Box::new(e), Box::new(arg)),
@@ -281,17 +456,61 @@ impl<'a> Parser<'a, '_> {
         }
         Ok(e)
     }
+    fn record(&mut self, constructor: Option<AttributeKey>) -> Result<Form> {
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut method_names = BTreeSet::new();
+        let mut keys = BTreeSet::<Vec<String>>::new();
+        while !self.take("}") {
+            let span = self.cur().span.clone();
+            let mut key = vec![self.key()?];
+            if self.cur().text == "(" {
+                let name = key.pop().unwrap();
+                if !method_names.insert(name.name.clone()) {
+                    return Err(Error::at(
+                        name.span,
+                        format!("duplicate method {}", name.name),
+                    ));
+                }
+                methods.push(self.method(name, false)?);
+                self.expect(";")?;
+                continue;
+            }
+            while self.take(".") {
+                key.push(self.key()?);
+            }
+            let names: Vec<_> = key.iter().map(|k| k.name.clone()).collect();
+            // Sorted paths with a common prefix are adjacent.
+            let after = keys
+                .range(names.clone()..)
+                .next()
+                .is_some_and(|k| k.starts_with(&names));
+            let before = keys
+                .range(..names.clone())
+                .next_back()
+                .is_some_and(|k| names.starts_with(k));
+            if before || after {
+                return Err(Error::at(
+                    span,
+                    format!("conflicting attribute {}", names.join(".")),
+                ));
+            }
+            keys.insert(names);
+            self.expect("=")?;
+            fields.push((key, self.expr()?));
+            self.expect(";")?;
+        }
+
+        Ok(Form::Record(Record {
+            constructor,
+            fields,
+            methods,
+        }))
+    }
     fn atom(&mut self) -> Result<Expr> {
         let start = self.cur().span.start;
         let form = if self.take("(") {
-            let lambda = self.cur().kind == Kind::Word
-                && (self
-                    .tokens
-                    .get(self.i + 1)
-                    .is_some_and(|t| matches!(t.text, ":" | ","))
-                    || (self.tokens.get(self.i + 1).is_some_and(|t| t.text == ")")
-                        && self.tokens.get(self.i + 2).is_some_and(|t| t.text == "=>")));
-            if lambda {
+            if self.lambda_heads.contains(&(self.i - 1)) {
                 let mut params = Vec::new();
                 let mut names = BTreeSet::new();
                 loop {
@@ -326,36 +545,7 @@ impl<'a> Parser<'a, '_> {
                 e.form
             }
         } else if self.take("{") {
-            let mut fields = Vec::new();
-            let mut keys = BTreeSet::<Vec<String>>::new();
-            while !self.take("}") {
-                let span = self.cur().span.clone();
-                let mut key = vec![self.key()?];
-                while self.take(".") {
-                    key.push(self.key()?);
-                }
-                let names: Vec<_> = key.iter().map(|k| k.name.clone()).collect();
-                // Sorted paths with a common prefix are adjacent.
-                let after = keys
-                    .range(names.clone()..)
-                    .next()
-                    .is_some_and(|k| k.starts_with(&names));
-                let before = keys
-                    .range(..names.clone())
-                    .next_back()
-                    .is_some_and(|k| names.starts_with(k));
-                if before || after {
-                    return Err(Error::at(
-                        span,
-                        format!("conflicting attribute {}", names.join(".")),
-                    ));
-                }
-                keys.insert(names);
-                self.expect("=")?;
-                fields.push((key, self.expr()?));
-                self.expect(";")?;
-            }
-            Form::Record(fields)
+            self.record(None)?
         } else if self.take("[") {
             let mut items = Vec::new();
             while !self.take("]") {
@@ -411,6 +601,11 @@ impl<'a> Parser<'a, '_> {
                 }
                 Kind::String => Form::String(decode(&self.bump())?),
                 Kind::Path => Form::Path(self.bump().text.into()),
+                Kind::Word if self.tokens.get(self.i + 1).is_some_and(|t| t.text == "{") => {
+                    let key = self.named_key(NameRole::Type)?;
+                    self.expect("{")?;
+                    self.record(Some(key))?
+                }
                 Kind::Word => Form::Var(self.name(NameRole::Variable)?),
                 _ => return Err(self.error("expected an expression")),
             }

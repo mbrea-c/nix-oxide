@@ -1,10 +1,20 @@
-use crate::parser::{Kind, Token, lex, parse};
+use crate::parser::{Kind, NameRole, Token, lex, parse_tokens};
 use crate::syntax::Result;
+use std::collections::BTreeSet;
 use unicode_width::UnicodeWidthStr;
 
 pub fn format(source: &str, max_width: usize) -> Result<String> {
-    let body_start = parse(source)?.body.span.start;
     let tokens = lex(source)?;
+    let mut selectors = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let file = parse_tokens(tokens.clone(), &mut |offset, role| {
+        if role == NameRole::MethodOperator {
+            selectors.insert(offset);
+        } else if matches!(role, NameRole::Property | NameRole::Function) {
+            names.insert(offset);
+        }
+    })?;
+    let mut after_selector = false;
     let mut out = String::new();
     let mut indent = 0usize;
     let mut newline = false;
@@ -44,7 +54,10 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             .find(|t| t.kind != Kind::Comment)
             .map(|t| t.text)
             .unwrap_or("");
-        let is_keyword = prev != "." && !matches!(next, "=" | "." | ":");
+        let is_keyword = !names.contains(&t.span.start)
+            && !after_selector
+            && prev != "."
+            && !matches!(next, "=" | "." | ":");
         let closes_group = matches!(s, ")" | "]") && groups.last() == Some(&true);
         let closes = s == "}" || closes_group || (s == "in" && is_keyword);
         if closes {
@@ -58,6 +71,8 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             start_line(&mut out, indent)
         } else if !out.is_empty()
             && !empty_braces
+            && !after_selector
+            && !selectors.contains(&t.span.start)
             && (needs_space(prev, s) || (prev_kind == Kind::Path && s == "."))
         {
             out.push(' ')
@@ -90,11 +105,15 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             }
             ";" => {
                 newline = true;
-                between_items = t.span.start < body_start;
             }
             "," if groups.last() == Some(&true) => newline = true,
             _ => {}
         }
+        if file.declaration_ends.binary_search(&t.span.end).is_ok() {
+            newline = true;
+            between_items = true;
+        }
+        after_selector = selectors.contains(&t.span.start);
         prev = s;
         prev_kind = t.kind;
         end = t.span.end;
@@ -250,7 +269,7 @@ fn break_rank(prev: &str, next: &crate::parser::Token<'_>) -> u8 {
         ("(" | "[", _) => 3,
         ("=" | ":", _) => 4,
         (_, "then" | "else" | "+" | "as") => 5,
-        (_, ".") => 6,
+        (_, "." | ":" | "::") => 6,
         (_, ";" | "," | ")" | "]" | ">" | "=>" | "(") => 9,
         _ => 8,
     }
@@ -265,8 +284,8 @@ fn start_line(out: &mut String, indent: usize) {
     }
 }
 fn needs_space(prev: &str, cur: &str) -> bool {
-    if matches!(cur, "." | "," | ";" | ":" | ")" | "]" | ">" | "<")
-        || matches!(prev, "." | "(" | "[" | "<")
+    if matches!(cur, "." | "::" | "," | ";" | ":" | ")" | "]" | ">" | "<")
+        || matches!(prev, "." | "::" | "(" | "[" | "<")
     {
         return false;
     }

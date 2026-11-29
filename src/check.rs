@@ -50,7 +50,10 @@ pub fn nix_path(dir: &Path, target: &Path) -> String {
     }
 }
 type Aliases = BTreeMap<String, Annotation>;
-type Types = BTreeMap<String, Type>;
+pub(super) type Types = BTreeMap<String, Type>;
+mod interfaces;
+use interfaces::{Defaults, interface_annotation, merge_shapes};
+
 fn resolve(
     a: &Annotation,
     aliases: &Aliases,
@@ -58,6 +61,25 @@ fn resolve(
     visiting: &mut BTreeSet<String>,
 ) -> Result<Type> {
     Ok(match &a.form {
+        TypeForm::Receiver => Type::Receiver,
+        TypeForm::Unit => Type::Unit,
+        TypeForm::Function(a, b) => Type::Function(
+            Box::new(resolve(a, aliases, cache, visiting)?),
+            Box::new(resolve(b, aliases, cache, visiting)?),
+        ),
+        TypeForm::Intersection(parts) => {
+            let mut fields = Types::new();
+            for part in parts {
+                let Type::Record(next) = resolve(part, aliases, cache, visiting)? else {
+                    return Err(Error::at(
+                        part.span.clone(),
+                        "an intersection requires record types",
+                    ));
+                };
+                merge_shapes(&mut fields, next, &part.span)?;
+            }
+            Type::Record(fields)
+        }
         TypeForm::List(t) => Type::List(Box::new(resolve(t, aliases, cache, visiting)?)),
         TypeForm::Record(fields) => Type::Record(
             fields
@@ -91,16 +113,39 @@ fn resolve(
 }
 
 fn accepts(expected: &Type, actual: &Type) -> bool {
+    compatible(expected, actual, true)
+}
+
+fn compatible(expected: &Type, actual: &Type, check_receivers: bool) -> bool {
+    let fits = |e: &Type, a: &Type| compatible(e, a, check_receivers);
     match (expected, actual) {
-        (Type::Dyn, _) | (_, Type::Dyn) => true,
-        (Type::Record(a), Type::Record(b)) => a
-            .iter()
-            .all(|(k, v)| b.get(k).is_some_and(|t| accepts(v, t))),
-        (Type::List(a), Type::List(b)) => accepts(a, b),
-        (Type::Function(a, r), Type::Function(b, s)) => accepts(b, a) && accepts(r, s),
+        (Type::Dyn | Type::Receiver, _) | (_, Type::Dyn | Type::Receiver) => true,
+        (Type::Record(required), Type::Record(fields)) => required.iter().all(|(name, ty)| {
+            let Some(field) = fields.get(name) else {
+                return false;
+            };
+            if !fits(ty, field) {
+                return false;
+            }
+            if check_receivers
+                && name == "__methods"
+                && let (Type::Record(expected_methods), Type::Record(methods)) = (ty, field)
+            {
+                // A foreign method must accept its own containing record as self.
+                // Its self-relative method slots were already compared above.
+                return expected_methods.keys().all(|k| match methods.get(k) {
+                    Some(Type::Function(receiver, _)) => compatible(receiver, actual, false),
+                    _ => true,
+                });
+            }
+            true
+        }),
+        (Type::List(a), Type::List(b)) => fits(a, b),
+        (Type::Function(a, r), Type::Function(b, s)) => fits(b, a) && fits(r, s),
         _ => actual == expected,
     }
 }
+
 fn expect(ty: &Type, v: &Value, span: &Span) -> Result<()> {
     if accepts(ty, &v.ty) {
         Ok(())
@@ -129,7 +174,8 @@ fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
 
 fn guard(value: &str, ty: &Type, label: &str) -> String {
     let (test, body) = match ty {
-        Type::Dyn => return value.into(),
+        Type::Dyn | Type::Receiver => return value.into(),
+        Type::Unit => ("isNull", "v".into()),
         Type::Int => ("isInt", "v".into()),
         Type::Bool => ("isBool", "v".into()),
         Type::String => ("isString", "v".into()),
@@ -152,24 +198,39 @@ fn guard(value: &str, ty: &Type, label: &str) -> String {
             out.push('}');
             ("isAttrs", out)
         }
-        // Function annotations aren't part of the surface grammar.
-        Type::Function(..) => unreachable!("only surface types have boundary contracts"),
+        Type::Function(arg, result) => {
+            let argument = guard("arg", arg, &format!("{label} argument"));
+            let body = guard(
+                &format!("(v {argument})"),
+                result,
+                &format!("{label} result"),
+            );
+            ("isFunction", format!("(arg: {body})"))
+        }
     };
     let message = quote(&format!("{label}: expected {ty}"));
     format!("((v: if builtins.{test} v then {body} else throw {message}) {value})")
 }
 
-// Nix let bindings share a scope. Infer dependencies first, keeping evaluation lazy.
-fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Access<'a> {
+    Value,
+    Field(&'a str),
+    Method(&'a str),
+}
+
+// Let ordering needs the names; structural receiver inference also needs the
+// members read from each name. Both must observe exactly the same scopes.
+fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)>) {
     use Form::*;
     match &expr.form {
         Var(n) => {
-            names.insert(n);
+            names.insert((n, Access::Value));
         }
         Lambda(n, _, body) => {
             let mut inner = BTreeSet::new();
             free_variables(body, &mut inner);
-            inner.remove(n.as_str());
+            inner.retain(|(name, _)| *name != n);
             names.extend(inner);
         }
         Let(bindings, body) => {
@@ -179,7 +240,7 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
             }
             free_variables(body, &mut inner);
             for (name, _) in bindings {
-                inner.remove(name.as_str());
+                inner.retain(|(v, _)| *v != name);
             }
             names.extend(inner);
         }
@@ -192,9 +253,18 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
                 free_variables(v, names)
             }
         }
-        Record(fields) => {
-            for (_, v) in fields {
-                free_variables(v, names)
+        Record(record) => {
+            for (_, v) in &record.fields {
+                free_variables(v, names);
+            }
+            for method in &record.methods {
+                let mut local = BTreeSet::new();
+                free_variables(method.body.as_ref().unwrap(), &mut local);
+                local.retain(|(v, _)| *v != "self");
+                for param in &method.params {
+                    local.retain(|(v, _)| *v != param.key.name);
+                }
+                names.extend(local);
             }
         }
         If(c, a, b) => {
@@ -202,8 +272,16 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
                 free_variables(v, names)
             }
         }
-        Cast(x, _) | Select(x, _) => free_variables(x, names),
-        Int(_) | Bool(_) | String(_) | Path(_) | Import(_) => {}
+        Select(x, key) | Method(x, key, _) if matches!(x.form, Var(_)) => {
+            let Var(name) = &x.form else { unreachable!() };
+            let access = match &expr.form {
+                Select(..) => Access::Field(&key.name),
+                _ => Access::Method(&key.name),
+            };
+            names.insert((name, access));
+        }
+        Cast(x, _) | Select(x, _) | Method(x, _, _) => free_variables(x, names),
+        Unit | Int(_) | Bool(_) | String(_) | Path(_) | Import(_) => {}
     }
 }
 
@@ -220,7 +298,11 @@ fn binding_order(bindings: &[(String, Expr)]) -> Result<Vec<usize>> {
         let mut names = BTreeSet::new();
         free_variables(expr, &mut names);
         let mut count = 0;
-        for dep in names.into_iter().filter_map(|n| indices.get(n)) {
+        let dependencies: BTreeSet<_> = names
+            .into_iter()
+            .filter_map(|(n, _)| indices.get(n))
+            .collect();
+        for dep in dependencies {
             dependents[*dep].push(i);
             count += 1;
         }
@@ -257,7 +339,13 @@ pub struct Checker<'a> {
     pub path: &'a Path,
     pub out_dir: &'a Path,
     pub import: &'a mut Importer<'a>,
+    definitions: Aliases,
     aliases: Types,
+    defaults: Defaults,
+    compiled_defaults: BTreeMap<usize, (String, BTreeSet<usize>)>,
+    referenced_defaults: BTreeSet<usize>,
+    local_defaults: bool,
+    default_receivers: BTreeMap<usize, Type>,
     report_type: &'a mut ReportType<'a>,
 }
 
@@ -270,6 +358,19 @@ impl<'a> Checker<'a> {
         report_type: &'a mut ReportType<'a>,
         import: &'a mut Importer<'a>,
     ) -> Result<Value> {
+        let mut definitions = file.aliases.clone();
+        let mut defaults = Defaults::new();
+        let mut supersedes = BTreeMap::new();
+        for (name, interface) in &file.interfaces {
+            interfaces::inherit_defaults(
+                name,
+                &file.interfaces,
+                &mut defaults,
+                &mut BTreeSet::new(),
+                &mut supersedes,
+            )?;
+            definitions.insert(name.clone(), interface_annotation(interface));
+        }
         let mut c = Self {
             file,
             source,
@@ -277,17 +378,29 @@ impl<'a> Checker<'a> {
             out_dir,
             import,
             report_type,
+            definitions,
             aliases: Types::new(),
+            defaults,
+            compiled_defaults: BTreeMap::new(),
+            referenced_defaults: BTreeSet::new(),
+            local_defaults: false,
+            default_receivers: BTreeMap::new(),
         };
-        for def in file.aliases.values() {
-            c.annotation(def)?;
+        for (name, def) in &c.definitions {
+            let ty = resolve(def, &c.definitions, &mut c.aliases, &mut BTreeSet::new())?;
+            c.aliases.insert(name.clone(), ty);
         }
-        c.expr(&file.body, &Types::new())
+        c.check_defaults()?;
+        // Nix requires flake.nix to remain a literal attribute set.
+        c.local_defaults = path.file_name().is_some_and(|name| name == "flake.ox");
+        let mut value = c.expr(&file.body, &Types::new())?;
+        value.nix = c.with_defaults(value.nix, &c.referenced_defaults);
+        Ok(value)
     }
     fn annotation(&mut self, a: &Annotation) -> Result<Type> {
         resolve(
             a,
-            &self.file.aliases,
+            &self.definitions,
             &mut self.aliases,
             &mut BTreeSet::new(),
         )
@@ -303,9 +416,47 @@ impl<'a> Checker<'a> {
             self.path.file_name().unwrap().to_string_lossy()
         )
     }
+    fn record_fields(&mut self, fields: &Fields, env: &Types) -> Result<(Types, String)> {
+        let mut types = BTreeMap::new();
+        let mut out = String::new();
+        for (keys, expr) in fields {
+            let v = self.expr(expr, env)?;
+            let mut branch = &mut types;
+            for k in &keys[..keys.len() - 1] {
+                let t = branch
+                    .entry(k.name.clone())
+                    .or_insert_with(|| Type::Record(BTreeMap::new()));
+                let Type::Record(b) = t else {
+                    unreachable!("parser rejected overlapping fields")
+                };
+                branch = b;
+            }
+            branch.insert(keys.last().unwrap().name.clone(), v.ty);
+            let attr = keys
+                .iter()
+                .map(|k| quote(&k.name))
+                .collect::<Vec<_>>()
+                .join(".");
+            out.push_str(&format!("{attr} = {}; ", v.nix));
+        }
+
+        // Every occurrence of a dotted prefix denotes the completed subrecord.
+        for (keys, _) in fields {
+            let mut branch = &types;
+            for key in keys {
+                let current = &branch[&key.name];
+                (self.report_type)(&key.span, current);
+                if let Type::Record(fields) = current {
+                    branch = fields;
+                }
+            }
+        }
+        Ok((types, out))
+    }
     fn expr(&mut self, e: &Expr, env: &Types) -> Result<Value> {
         use Form::*;
         let (ty, nix) = match &e.form {
+            Unit => (Type::Unit, "null".into()),
             Int(n) => (
                 Type::Int,
                 if *n == i64::MIN {
@@ -346,44 +497,8 @@ impl<'a> Checker<'a> {
                     format!("[ {} ]", nix.join(" ")),
                 )
             }
-            Record(fields) => {
-                let mut types = BTreeMap::new();
-                let mut out = std::string::String::from("{ ");
-                for (keys, expr) in fields {
-                    let v = self.expr(expr, env)?;
-                    let mut branch = &mut types;
-                    for k in &keys[..keys.len() - 1] {
-                        let t = branch
-                            .entry(k.name.clone())
-                            .or_insert_with(|| Type::Record(BTreeMap::new()));
-                        let Type::Record(b) = t else {
-                            unreachable!("parser rejected overlapping fields")
-                        };
-                        branch = b;
-                    }
-                    branch.insert(keys.last().unwrap().name.clone(), v.ty);
-                    let attr = keys
-                        .iter()
-                        .map(|k| quote(&k.name))
-                        .collect::<Vec<_>>()
-                        .join(".");
-                    out.push_str(&format!("{attr} = {}; ", v.nix));
-                }
-                out.push('}');
-                let ty = Type::Record(types);
-                // Every occurrence of a dotted prefix denotes the completed subrecord.
-                for (keys, _) in fields {
-                    let mut current = &ty;
-                    for key in keys {
-                        let Type::Record(children) = current else {
-                            unreachable!("validated attribute path")
-                        };
-                        current = &children[&key.name];
-                        (self.report_type)(&key.span, current);
-                    }
-                }
-                (ty, out)
-            }
+            Record(record) => self.record(record, env, &e.span)?,
+            Method(base, key, unbound) => self.select_method(base, key, *unbound, env)?,
             Let(bindings, body) => {
                 let mut local = env.clone();
                 let mut out = std::string::String::from("(let ");

@@ -101,6 +101,69 @@ type Options = {
   demands them. A record field or list element can be checked individually.
   Reading the SSH port leaves unrelated settings unevaluated.
 
+### Interfaces and methods
+
+An interface describes required fields and methods. Use `extends` for one or
+more parent interfaces and `&` when a consumer needs several structural
+contracts. An ordinary record can satisfy an interface by its shape.
+
+```text
+interface HasPort {
+  port: Int;
+}
+
+interface PortRange extends HasPort {
+  portAt(self, offset: Int): Int = self.port + offset;
+}
+
+interface Named {
+  name: String;
+}
+
+interface Service extends Named, PortRange {}
+
+let
+  ssh = Service { name = "ssh"; port = 22; };
+  next = (s: Named & PortRange) => s:portAt(1);
+in next(ssh)
+```
+
+`Service { ... }` checks the supplied fields, preserves extra fields, and
+installs inherited defaults. A signature ending in `;` requires an
+implementation. Supply a method with `portAt(self, offset) = ...;` in the
+literal. Overrides inherit omitted argument and return types from the
+signature. Plain record literals can define methods too. A cast such as
+`import ./host.nix as Service` checks the existing value lazily. Default
+implementations belong to construction.
+
+| Ox | Meaning | Nix for a variable `a` |
+|---|---|---|
+| `a.b(p)` | Call the ordinary function attribute | `a.b p` |
+| `a:b` | Take the method bound to `a` | `a.__methods.b a` |
+| `a:b(p)` | Call that bound method | `a.__methods.b a p` |
+| `a::b` | Take the unbound implementation | `a.__methods.b` |
+| `a::b(other, p)` | Use the implementation from `a` with `other` as its receiver | `a.__methods.b other p` |
+
+A method and an ordinary field can share a name. Nix code can implement or
+consume this same `__methods` attribute set directly. When a method has only
+`self`, invoke it with `a:b()`; Ox passes Nix `null` for the empty argument list.
+
+Repeated field requirements and method signatures must agree. A default
+inherited twice through a diamond is shared. If two parents supply different
+defaults for the same method, supply an explicit implementation in the child
+interface or in the constructor. Interfaces and aliases are file-local, and
+cyclic type declarations are diagnosed. Compiled values and their method types
+can cross local Ox imports.
+
+For an unbound interface method, the receiver must satisfy the declaring
+interface. For an anonymous method that reads `self.port`, Ox can infer a
+receiver requiring only `port`. This lets an unbound implementation operate
+on a plain data record.
+
+The [hosts example](examples/interfaces/hosts.ox) uses both bound and unbound
+methods. Run `ox compile examples/interfaces/hosts.ox` and
+`nix-instantiate --eval --strict --json examples/interfaces/hosts.nix`.
+
 ## Commands
 
 Install `ox` on your path with `cargo install --locked --path .`.

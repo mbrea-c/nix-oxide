@@ -167,7 +167,7 @@ impl<'a> Project<'a> {
         };
         let v = Checker::run(&file, source, path, dir, report_type, &mut import)?;
         if path.file_name().is_some_and(|s| s == "flake.ox") {
-            let valid = matches!((&file.body.form,&v.ty),(Form::Record(_),Type::Record(attrs)) if matches!(attrs.get("outputs"),Some(Type::Function(..))));
+            let valid = matches!((&file.body.form,&v.ty),(Form::Record(record),Type::Record(attrs)) if record.constructor.is_none() && matches!(attrs.get("outputs"),Some(Type::Function(..))));
             if !valid {
                 return Err(Error::at(
                     file.body.span,

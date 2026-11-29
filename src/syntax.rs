@@ -22,6 +22,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
+    Receiver,
+    Unit,
     Int,
     Bool,
     String,
@@ -34,6 +36,7 @@ pub enum Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Receiver => f.write_str("Self"),
             Self::List(t) => write!(f, "List<{t}>"),
             Self::Function(a, b) => write!(f, "({a}) -> {b}"),
             Self::Record(fields) => {
@@ -52,36 +55,80 @@ pub struct Annotation {
 }
 #[derive(Clone, Debug)]
 pub enum TypeForm {
+    Receiver,
     Name(String),
+    Unit,
+    Function(Box<Annotation>, Box<Annotation>),
+    Intersection(Vec<Annotation>),
     List(Box<Annotation>),
     Record(BTreeMap<String, Annotation>),
 }
+#[derive(Clone, Debug)]
+pub struct Parameter {
+    pub key: AttributeKey,
+    pub annotation: Option<Annotation>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Method {
+    pub key: AttributeKey,
+    pub receiver: Span,
+    pub params: Vec<Parameter>,
+    pub result: Option<Annotation>,
+    pub body: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Interface {
+    pub key: AttributeKey,
+    pub parents: Vec<AttributeKey>,
+    pub fields: Vec<(AttributeKey, Annotation)>,
+    pub methods: Vec<Method>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Record {
+    pub constructor: Option<AttributeKey>,
+    pub fields: Fields,
+    pub methods: Vec<Method>,
+}
+
 #[derive(Debug)]
 pub struct File {
+    pub interfaces: BTreeMap<String, Interface>,
+    pub declaration_ends: Vec<usize>,
     pub aliases: BTreeMap<String, Annotation>,
     pub body: Expr,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Expr {
     pub span: Span,
     pub form: Form,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AttributeKey {
     pub name: String,
     pub span: Span,
 }
 
 pub type Fields = Vec<(Vec<AttributeKey>, Expr)>;
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodAccess {
+    Bound,
+    Unbound,
+}
+
+#[derive(Clone, Debug)]
 pub enum Form {
+    Unit,
     Int(i64),
     Bool(bool),
     String(String),
     Path(String),
     Var(String),
     List(Vec<Expr>),
-    Record(Fields),
+    Record(Record),
+    Method(Box<Expr>, AttributeKey, MethodAccess),
     Let(Vec<(String, Expr)>, Box<Expr>),
     Lambda(String, Option<Annotation>, Box<Expr>),
     Call(Box<Expr>, Box<Expr>),

@@ -293,3 +293,58 @@ fn diagnostics_use_unsaved_imports_versions_and_utf16_ranges() {
     assert_eq!(*updates[2], json!([]));
     assert_eq!(updates[3], updates[0]);
 }
+
+#[test]
+fn interface_selectors_share_parsing_hover_and_semantic_tokens() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("host.ox")).unwrap();
+    let doc = json!({"uri":uri.as_str()});
+    let src = "interface A { f(self, n:Int):Int=n; }\ninterface B extends A {}\nlet a=B{}; in [(a : f)(1),a :: f(a,2)]";
+    let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
+    let mut req = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, src),
+        json!({"id":1,"method":"textDocument/formatting","params":{"textDocument":doc,"options":{}}}),
+        json!({"id":2,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}}),
+    ];
+    for (id, needle) in [(3, ": f"), (4, ":: f")] {
+        let col = src.lines().last().unwrap().find(needle).unwrap() + needle.len() - 1;
+        req.push(json!({"id":id,"method":"textDocument/hover","params":{"textDocument":doc,"position":{"line":2,"character":col}}}));
+    }
+    req.extend(shutdown());
+    let frames = session(&w, req);
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["method"] == "textDocument/publishDiagnostics"
+                && f["params"]["diagnostics"] == json!([]))
+    );
+    assert_eq!(response(&frames, 1)["result"][0]["newText"], expected);
+    let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"];
+    let tokens = highlights(src, response(&frames, 2), legend);
+    for (word, kind) in [
+        ("interface", "keyword"),
+        ("extends", "keyword"),
+        ("self", "parameter"),
+        ("::", "operator"),
+        (":", "operator"),
+        ("B", "type"),
+        ("f", "function"),
+    ] {
+        assert!(
+            tokens.contains(&(word.to_owned(), kind.to_owned())),
+            "missing highlight on {word}"
+        );
+    }
+    assert_eq!(
+        response(&frames, 3)["result"]["contents"]["value"],
+        "(Int) -> Int"
+    );
+    assert!(
+        response(&frames, 4)["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .ends_with("-> (Int) -> Int")
+    );
+}
