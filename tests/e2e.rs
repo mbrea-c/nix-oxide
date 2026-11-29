@@ -176,6 +176,54 @@ fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
 }
 
 #[test]
+fn grouped_parameters_and_arguments_preserve_partial_application() {
+    let w = Workspace::new();
+    w.write("entry.ox", "let add = (x: Int, y: Int, z: Int,) => x + y + z; inc = add(1, 2); in [add(10, 20, 12,), inc(39), add(1)(2)(39)]");
+    ok(w.cli(&["compile", "entry.ox"]));
+    assert_eq!(w.eval("import ./entry.nix"), json!([42, 42, 42]));
+    w.write("entry.ox", "((x, y: Int) => y)(0, true)");
+    fails(w.cli(&["check", "entry.ox"]), "expected Int, found Bool");
+    w.write("entry.ox", "(x, x) => x");
+    fails(w.cli(&["check", "entry.ox"]), "duplicate parameter x");
+}
+
+#[test]
+fn formatting_wraps_calls_lambdas_and_lists_at_the_requested_display_width() {
+    use unicode_width::UnicodeWidthStr;
+    let w = Workspace::new();
+    let source = r#"{ perSystem=nix.args.open-lib-pkgs-system((lib,pkgs,system)=>lib.optionalAttrs(nix.equal(system,"x86_64-linux"),{packages.vm=pkgs.vm;})); names=["界界","界界","界界","界界"]; }"#;
+    for width in [24, 44, 80, 100] {
+        let width_arg = width.to_string();
+        let args = ["fmt", "--max-width", &width_arg, "-"];
+        let formatted = ok(w.stdin(&args, source.as_bytes()));
+        for line in formatted.lines() {
+            assert!(line.width() <= width, "{width}: {line}");
+        }
+        assert_eq!(ok(w.stdin(&args, formatted.as_bytes())), formatted);
+        if width == 100 {
+            assert!(formatted.contains("(lib, pkgs, system) =>"), "{formatted}");
+        } else if width == 44 {
+            let lines: Vec<_> = formatted.lines().map(str::trim).collect();
+            assert!(
+                lines
+                    .windows(3)
+                    .any(|args| args == ["lib,", "pkgs,", "system"]),
+                "{formatted}"
+            );
+        }
+    }
+    let source = "{ value = \"a single literal wider than the budget\"; }";
+    let result = ok(w.stdin(&["fmt", "--max-width", "12", "-"], source.as_bytes()));
+    assert!(
+        result
+            .lines()
+            .filter(|line| line.width() > 12)
+            .eq(["\"a single literal wider than the budget\""])
+    );
+    fails(w.cli(&["fmt", "--max-width", "0"]), "invalid value");
+}
+
+#[test]
 fn formatter_separates_top_level_items_by_one_blank_line() {
     let w = Workspace::new();
     let source = "type Port=Int;type Host={port:Port}; # host\n\n\n# Configuration\nlet a=1;b=2;in{x=a;y=b;}";

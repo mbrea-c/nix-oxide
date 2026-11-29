@@ -10,6 +10,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use project::{Buffers, HEADER, Project, absolute};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{fs, io};
@@ -47,9 +48,21 @@ enum Command {
         /// Check whether the files are formatted
         #[arg(long)]
         check: bool,
+        #[command(flatten)]
+        layout: Layout,
     },
     /// Start the language server over stdio
-    Lsp,
+    Lsp {
+        #[command(flatten)]
+        layout: Layout,
+    },
+}
+
+#[derive(clap::Args)]
+struct Layout {
+    /// Maximum display columns per formatted line
+    #[arg(long, default_value = "100")]
+    max_width: NonZeroUsize,
 }
 
 type CliResult<T> = Result<T, String>;
@@ -88,7 +101,7 @@ fn input(path: &Path) -> CliResult<PathBuf> {
     Ok(absolute(path))
 }
 
-fn fmt_files(files: &[PathBuf], check: bool) -> CliResult<()> {
+fn fmt_files(files: &[PathBuf], check: bool, width: usize) -> CliResult<()> {
     let stdin = Path::new("-");
     if files.iter().any(|path| path == stdin) && (check || files.len() != 1) {
         return Err("use fmt - on its own".into());
@@ -104,7 +117,7 @@ fn fmt_files(files: &[PathBuf], check: bool) -> CliResult<()> {
         } else {
             source = fs::read_to_string(input(file)?).map_err(|e| format!("{name}: {e}"))?
         }
-        let formatted = format::format(&source).map_err(|e| {
+        let formatted = format::format(&source, width).map_err(|e| {
             let (line, col) = project::position(&source, e.span.start);
             format!("{name}:{}:{}: {}", line + 1, col + 1, e.message)
         })?;
@@ -188,8 +201,14 @@ fn run() -> CliResult<()> {
             output,
             check,
         }) => compile(&file, output.as_deref(), check),
-        Some(Command::Fmt { files, check }) => fmt_files(&files, check),
-        Some(Command::Lsp) => lsp::run().map_err(|e| e.to_string()),
+        Some(Command::Fmt {
+            files,
+            check,
+            layout,
+        }) => fmt_files(&files, check, layout.max_width.get()),
+        Some(Command::Lsp { layout }) => {
+            lsp::run(layout.max_width.get()).map_err(|e| e.to_string())
+        }
         None => Cli::command().print_help().map_err(|e| e.to_string()),
     }
 }

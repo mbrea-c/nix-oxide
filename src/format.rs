@@ -1,7 +1,8 @@
-use crate::parser::{Kind, lex, parse};
+use crate::parser::{Kind, Token, lex, parse};
 use crate::syntax::Result;
+use unicode_width::UnicodeWidthStr;
 
-pub fn format(source: &str) -> Result<String> {
+pub fn format(source: &str, max_width: usize) -> Result<String> {
     let body_start = parse(source)?.body.span.start;
     let tokens = lex(source)?;
     let mut out = String::new();
@@ -11,14 +12,18 @@ pub fn format(source: &str) -> Result<String> {
     let mut prev = "";
     let mut prev_kind = Kind::Eof;
     let mut end = 0;
+    let lists = comma_groups(&tokens);
     let mut groups = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         if t.kind == Kind::Eof {
             break;
         }
         let s = t.text;
-        let inline_comment =
-            t.kind == Kind::Comment && !out.is_empty() && !source[end..t.span.start].contains('\n');
+        let inline_comment = t.kind == Kind::Comment
+            && !out.is_empty()
+            && !source[end..t.span.start].contains('\n')
+            && out.rsplit('\n').next().unwrap_or("").width() + 1 + s.trim_end().width()
+                <= max_width;
         if between_items && !inline_comment {
             out.push('\n');
             between_items = false;
@@ -40,7 +45,8 @@ pub fn format(source: &str) -> Result<String> {
             .map(|t| t.text)
             .unwrap_or("");
         let is_keyword = prev != "." && !matches!(next, "=" | "." | ":");
-        let closes = s == "}" || (s == "in" && is_keyword);
+        let closes_group = matches!(s, ")" | "]") && groups.last() == Some(&true);
+        let closes = s == "}" || closes_group || (s == "in" && is_keyword);
         if closes {
             indent = indent.saturating_sub(1)
         }
@@ -56,15 +62,25 @@ pub fn format(source: &str) -> Result<String> {
         {
             out.push(' ')
         }
+        let vertical = lists[i].is_some_and(|flat| {
+            let column = out.rsplit('\n').next().unwrap_or("").width();
+            flat.saturating_add(column) > max_width
+        });
         out.push_str(s);
         newline = false;
         match s {
             "{" => {
-                groups.push("{");
+                groups.push(true);
                 indent += 1;
                 newline = true
             }
-            "(" | "[" | "<" => groups.push(s),
+            "(" | "[" | "<" => {
+                groups.push(vertical);
+                if vertical {
+                    indent += 1;
+                    newline = true;
+                }
+            }
             "}" | ")" | "]" | ">" => {
                 groups.pop();
             }
@@ -76,7 +92,7 @@ pub fn format(source: &str) -> Result<String> {
                 newline = true;
                 between_items = t.span.start < body_start;
             }
-            "," if groups.last() == Some(&"{") => newline = true,
+            "," if groups.last() == Some(&true) => newline = true,
             _ => {}
         }
         prev = s;
@@ -84,8 +100,162 @@ pub fn format(source: &str) -> Result<String> {
         end = t.span.end;
     }
     out.push('\n');
+    wrap(&out, max_width)
+}
+
+// Measure each comma-delimited group once. A comment or a nonempty record
+// forces the enclosing list to span lines. Its direct items then share a
+// single indentation level, including parameters with nested type annotations.
+fn comma_groups(tokens: &[Token<'_>]) -> Vec<Option<usize>> {
+    let mut sizes = vec![None; tokens.len()];
+    let mut stack = Vec::new();
+    let mut width = 0usize;
+    let mut hard_breaks = 0usize;
+    let mut prev = "";
+    for (i, t) in tokens.iter().enumerate() {
+        width += usize::from(i > 0 && needs_space(prev, t.text));
+        let start = width;
+        width += t.text.width();
+        match t.text {
+            "(" | "[" | "{" | "<" => stack.push((i, start, hard_breaks, false)),
+            "," => {
+                if let Some((_, _, _, comma)) = stack.last_mut() {
+                    *comma = true;
+                }
+            }
+            ")" | "]" | "}" | ">" => {
+                if let Some((open, start, breaks, true)) = stack.pop()
+                    && matches!(t.text, ")" | "]")
+                {
+                    sizes[open] = Some(if breaks == hard_breaks {
+                        width - start
+                    } else {
+                        usize::MAX
+                    });
+                }
+            }
+            _ => {}
+        }
+        if t.kind == Kind::Comment || t.text == ";" || (prev == "{" && t.text != "}") {
+            hard_breaks += 1;
+        }
+        prev = t.text;
+    }
+    sizes
+}
+
+// The first pass fixes syntax, comment placement, and hard breaks (records and
+// let bindings). Reflow each resulting line at token boundaries. Continuation
+// indentation carries into any block opened on the last segment of a line.
+fn wrap(source: &str, max_width: usize) -> Result<String> {
+    let mut out = String::new();
+    let mut levels = vec![0usize];
+    for line in source.lines() {
+        let code = line.trim_start_matches(' ');
+        if code.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        let level = (line.len() - code.len()) / 2;
+        let closing = code.starts_with('}') || code == "in" || code.starts_with("in ");
+        let base = if closing && levels.len() > level + 1 {
+            levels[level + 1].saturating_sub(2)
+        } else {
+            levels[level]
+        };
+        levels.truncate(level + 1);
+        let last_indent = if base.saturating_add(code.width()) <= max_width {
+            out.extend(std::iter::repeat_n(' ', base));
+            out.push_str(code);
+            out.push('\n');
+            base
+        } else {
+            wrap_line(&mut out, code, base, max_width)?
+        };
+        levels.push(last_indent + 2);
+    }
     Ok(out)
 }
+
+fn wrap_line(out: &mut String, code: &str, base: usize, width: usize) -> Result<usize> {
+    let mut tokens = lex(code)?;
+    tokens.pop(); // EOF
+    let mut depths = Vec::with_capacity(tokens.len());
+    let mut columns = Vec::with_capacity(tokens.len());
+    let mut column = 0;
+    let mut previous_end = 0;
+    let mut depth = 0usize;
+    for t in &tokens {
+        column += code[previous_end..t.span.start].width();
+        let end = column + t.text.width();
+        columns.push(column..end);
+        column = end;
+        previous_end = t.span.end;
+        if matches!(t.text, ")" | "]" | ">") {
+            depth = depth.saturating_sub(1);
+        }
+        depths.push(depth);
+        if matches!(t.text, "(" | "[" | "<") {
+            depth += 1;
+        }
+    }
+
+    let mut start = 0;
+    let mut block_indent = base;
+    while start < tokens.len() {
+        let first = &tokens[start];
+        let extra = if start == 0 || first.kind == Kind::Comment {
+            0
+        } else {
+            2 * depths[start].max(1)
+        };
+        // Reserve room for the first token even at very narrow widths.
+        let indent = (base + extra).min(width.saturating_sub(first.text.width()));
+        let available = width - indent;
+        let limit = columns[start].start.saturating_add(available);
+        let fit = columns
+            .partition_point(|span| span.end <= limit)
+            .max(start + 1);
+        let end = if fit == tokens.len() {
+            fit
+        } else {
+            (start + 1..=fit)
+                .min_by_key(|&i| {
+                    (
+                        break_rank(tokens[i - 1].text, &tokens[i]),
+                        depths[i],
+                        std::cmp::Reverse(i),
+                    )
+                })
+                .unwrap()
+        };
+        out.extend(std::iter::repeat_n(' ', indent));
+        out.push_str(&code[first.span.start..tokens[end - 1].span.end]);
+        out.push('\n');
+        if first.kind != Kind::Comment {
+            block_indent = indent;
+        }
+        start = end;
+    }
+    Ok(block_indent)
+}
+
+// Prefer complete lambda heads, arguments and operands. Any two tokens may
+// be separated by whitespace when even these logical pieces exceed the limit.
+fn break_rank(prev: &str, next: &crate::parser::Token<'_>) -> u8 {
+    match (prev, next.text) {
+        _ if next.kind == Kind::Comment => 0,
+        ("=>", _) => 1,
+        (",", _) => 2,
+        ("(" | "[", _) => 3,
+        ("=" | ":", _) => 4,
+        (_, "then" | "else" | "+" | "as") => 5,
+        (_, ".") => 6,
+        (_, ";" | "," | ")" | "]" | ">" | "=>" | "(") => 9,
+        _ => 8,
+    }
+}
+
 fn start_line(out: &mut String, indent: usize) {
     if !out.is_empty() {
         out.push('\n')

@@ -256,9 +256,19 @@ impl<'a> Parser<'a, '_> {
             let form = if self.take(".") {
                 Form::Select(Box::new(e), self.key()?)
             } else if self.take("(") {
-                let arg = self.expr()?;
+                loop {
+                    let arg = self.expr()?;
+                    e = Expr {
+                        span: start..arg.span.end,
+                        form: Form::Call(Box::new(e), Box::new(arg)),
+                    };
+                    if !self.take(",") || self.cur().text == ")" {
+                        break;
+                    }
+                }
                 self.expect(")")?;
-                Form::Call(Box::new(e), Box::new(arg))
+                e.span.end = self.tokens[self.i - 1].span.end;
+                continue;
             } else if self.take("as") {
                 Form::Cast(Box::new(e), self.annotation()?)
             } else {
@@ -275,19 +285,41 @@ impl<'a> Parser<'a, '_> {
         let start = self.cur().span.start;
         let form = if self.take("(") {
             let lambda = self.cur().kind == Kind::Word
-                && (self.tokens.get(self.i + 1).is_some_and(|t| t.text == ":")
+                && (self
+                    .tokens
+                    .get(self.i + 1)
+                    .is_some_and(|t| matches!(t.text, ":" | ","))
                     || (self.tokens.get(self.i + 1).is_some_and(|t| t.text == ")")
                         && self.tokens.get(self.i + 2).is_some_and(|t| t.text == "=>")));
             if lambda {
-                let param = self.name(NameRole::Parameter)?;
-                let ty = if self.take(":") {
-                    Some(self.annotation()?)
-                } else {
-                    None
-                };
+                let mut params = Vec::new();
+                let mut names = BTreeSet::new();
+                loop {
+                    let span = self.cur().span.clone();
+                    let param = self.name(NameRole::Parameter)?;
+                    if !names.insert(param.clone()) {
+                        return Err(Error::at(span, format!("duplicate parameter {param}")));
+                    }
+                    let ty = if self.take(":") {
+                        Some(self.annotation()?)
+                    } else {
+                        None
+                    };
+                    params.push((span.start, param, ty));
+                    if !self.take(",") || self.cur().text == ")" {
+                        break;
+                    }
+                }
                 self.expect(")")?;
                 self.expect("=>")?;
-                Form::Lambda(param, ty, Box::new(self.expr()?))
+                let mut body = self.expr()?;
+                for (param_start, param, ty) in params.into_iter().rev() {
+                    body = Expr {
+                        span: param_start..body.span.end,
+                        form: Form::Lambda(param, ty, Box::new(body)),
+                    };
+                }
+                body.form
             } else {
                 let e = self.expr()?;
                 self.expect(")")?;

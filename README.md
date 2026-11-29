@@ -87,7 +87,9 @@ type Options = {
   relative paths, integer addition, and `if … then … else …`. Strings use JSON
   escapes and literal text. Use `#` for line comments.
 - **Functions and bindings.** Write `(x: Int) => x + 1` and call it with
-  `f(41)`. The checker infers return types. An unannotated parameter has type
+  `f(41)`. Write `(x: Int, y: Int) => x + y` for a curried function.
+  Both `f(x, y)` and `f(x)(y)` apply two arguments, and `f(x)` can be
+  passed around as a partial application. The checker infers return types. An unannotated parameter has type
   `Dyn`. Names in a `let … in …` group share a scope and can be referenced
   before their definition. This version diagnoses cycles in bindings, aliases,
   and Oxide imports.
@@ -128,8 +130,12 @@ Associate `*.ox` with the language ID `nix-oxide` and configure a stdio language
 server with the command `["ox", "lsp"]`. The server provides semantic
 highlighting, publishes parse and type diagnostics, shows inferred expression
 types on hover, and supports document formatting. It checks unsaved buffers,
-including imports open in the same editor. The CLI and LSP use the same
-formatter.
+including imports open in the same editor. Both formatters default to 100
+display columns. For 80 columns, use `ox fmt --max-width 80` and set the
+server command to `["ox", "lsp", "--max-width", "80"]`. A wrapped parameter
+or argument list puts each item on its own line. A single token, such as a
+string literal, can exceed the limit. Whitespace between tokens is optional
+where the tokens can still be distinguished.
 
 For Neovim 0.11 or later, add this to your Lua configuration after installing
 the binary.

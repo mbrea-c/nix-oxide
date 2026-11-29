@@ -3,6 +3,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 fn session(w: &Workspace, messages: Vec<Value>) -> Vec<Value> {
+    session_with(w, &["lsp"], messages)
+}
+fn session_with(w: &Workspace, args: &[&str], messages: Vec<Value>) -> Vec<Value> {
     let mut stdin = Vec::new();
     for mut msg in messages {
         msg["jsonrpc"] = json!("2.0");
@@ -10,7 +13,7 @@ fn session(w: &Workspace, messages: Vec<Value>) -> Vec<Value> {
         stdin.extend(format!("Content-Length: {}\r\n\r\n", body.len()).bytes());
         stdin.extend(body);
     }
-    let output = ok(w.stdin(&["lsp"], &stdin));
+    let output = ok(w.stdin(args, &stdin));
     let mut frames = Vec::new();
     let mut rest = output.as_str();
     while !rest.is_empty() {
@@ -46,7 +49,7 @@ fn highlights(source: &str, reply: &Value, legend: &Value) -> Vec<(String, Strin
     let lines: Vec<Vec<u16>> = source.lines().map(|s| s.encode_utf16().collect()).collect();
     let (mut line, mut start, mut end) = (0, 0, 0);
     let mut result = Vec::new();
-    for fields in data.chunks_exact(5) {
+    for fields in data.as_chunks::<5>().0 {
         let n = |i: usize| fields[i].as_u64().unwrap() as usize;
         if n(0) != 0 {
             line += n(0);
@@ -129,6 +132,28 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
     );
     assert_eq!(response(&frames, 3)["result"]["data"], json!([]));
     assert_eq!(response(&frames, 4)["error"]["code"], -32602);
+}
+
+#[test]
+fn grouped_parameters_accept_arbitrary_line_breaks_in_the_editor() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("multiline.ox")).unwrap();
+    let source = "let add = (\r\n  first: Int, # first operand\n\tsecond: Int,\nthird: Int,\n)\n=> first + second + third; in add(1,\n 2,\t3)";
+    let args = ["--max-width", "23"];
+    let expected = ok(w.stdin(&["fmt", args[0], args[1], "-"], source.as_bytes()));
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, source),
+        json!({"id":1,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri.as_str()},"options":{"tabSize":2,"insertSpaces":true}}}),
+    ];
+    requests.extend(shutdown());
+    let frames = session_with(&w, &["lsp", args[0], args[1]], requests);
+    let diagnostics = frames
+        .iter()
+        .find(|frame| frame["method"] == "textDocument/publishDiagnostics")
+        .unwrap();
+    assert_eq!(diagnostics["params"]["diagnostics"], json!([]));
+    assert_eq!(response(&frames, 1)["result"][0]["newText"], expected);
 }
 
 #[test]

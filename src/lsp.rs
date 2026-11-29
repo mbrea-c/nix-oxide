@@ -94,7 +94,7 @@ impl Documents {
     }
 }
 
-pub fn run() -> io::Result<()> {
+pub fn run(width: usize) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     let mut docs = Documents::default();
@@ -176,7 +176,7 @@ pub fn run() -> io::Result<()> {
             }
             "textDocument/formatting" => match path.as_ref().and_then(|p| docs.text.get(p)) {
                 Some(source) => {
-                    let edits = match format(source) {
+                    let edits = match format(source, width) {
                         Ok(text) if &text != source => {
                             vec![json!({"range":range(source,&(0..source.len())),"newText":text})]
                         }
