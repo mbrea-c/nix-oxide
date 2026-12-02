@@ -1,18 +1,18 @@
 import type { SshOptions } from input::policy::contracts::ssh;
 
 {
-  package.name = "fleet";
-  package.version = "0.2.0";
-  inputs.policy.path = "./policy";
-  inputs.inventory = {
-    kind = "flake";
-    url = "path:./inventory";
-  };
-  export.flake = true;
-  outputs = { policy, inventory, ... } => let
+  package.name: "fleet",
+  package.version: "0.2.0",
+  inputs.policy.path: "./policy",
+  inputs.inventory: {
+    kind: "flake",
+    url: "path:./inventory",
+  },
+  export.flake: true,
+  outputs: { policy, inventory, ... } => let
     laptop = inventory.lib.laptop as SshOptions;
   in {
-    nixosModules.default = policy.lib.ssh(laptop);
-    nixosModules.service = policy.lib.service(laptop);
-  };
+    nixosModules.default: policy.lib.ssh(laptop),
+    nixosModules.service: policy.lib.service(laptop),
+  },
 }

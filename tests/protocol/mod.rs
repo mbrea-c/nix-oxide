@@ -463,7 +463,7 @@ fn lsp_formats_lists_and_attribute_sets_at_its_configured_width() {
     let frames = session_with(&w, &["lsp", "--max-width", "19"], req);
     assert_eq!(
         response(&frames, 1)["result"][0]["newText"],
-        "{\n  short = [1];\n  ctx = { x = 1; };\n  long = [\n    111,\n    222,\n    333,\n  ];\n}\n"
+        "{\n  short: [1],\n  ctx: { x: 1 },\n  long: [\n    111,\n    222,\n    333,\n  ],\n}\n"
     );
 }
 
@@ -502,4 +502,31 @@ fn interpolation_hover_and_semantic_tokens_inside_embedded_lua() {
         assert_eq!(hover["contents"]["value"], "String");
         assert_eq!(hover["range"]["start"], json!({"line":1,"character":col}));
     }
+}
+
+#[test]
+fn enum_patterns_expose_types_and_semantic_tokens() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("target.yax")).unwrap();
+    let source = "enum Target { Local, Ssh { port: Int } }\ntarget: Target => match target {\n  Target::Local => 22,\n  Target::Ssh { port } => port,\n}";
+    let doc = json!({"uri":uri.as_str()});
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, source),
+        json!({"id":1,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":doc,"position":{"line":3,"character":16}}}),
+    ];
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"];
+    let tokens = highlights(source, response(&frames, 1), legend);
+    for (word, kind) in [
+        ("match", "keyword"),
+        ("Ssh", "enumMember"),
+        ("port", "parameter"),
+    ] {
+        assert!(tokens.iter().any(|(text, ty)| text == word && ty == kind));
+    }
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Int");
 }

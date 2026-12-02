@@ -1,5 +1,5 @@
 use crate::parser::{self, Kind, NameRole, Token};
-use crate::syntax::{Expr, Form, LambdaParam, Method, StringPart};
+use crate::syntax::{Expr, Form, LambdaParam, Method, MethodAccess, StringPart, TypeForm};
 use std::collections::BTreeMap;
 
 pub const LEGEND: &[&str] = &[
@@ -13,6 +13,7 @@ pub const LEGEND: &[&str] = &[
     "number",
     "comment",
     "operator",
+    "enumMember",
 ];
 
 type Roles = BTreeMap<usize, NameRole>;
@@ -91,7 +92,29 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 resolve(item, env, roles, false);
             }
         }
-        Form::Method(base, _, _) => resolve(base, env, roles, false),
+        Form::Method(base, key, access) => {
+            resolve(base, env, roles, false);
+            if *access == MethodAccess::Unbound
+                && matches!(&base.form, Form::Var(name) if env.get(name.as_str()) == Some(&NameRole::Type))
+            {
+                roles.insert(key.span.start, NameRole::Variant);
+            }
+        }
+        Form::Variant(_, _, fields) => {
+            for (_, value) in fields {
+                resolve(value, env, roles, false);
+            }
+        }
+        Form::Match(target, arms) => {
+            resolve(target, env, roles, false);
+            for arm in arms {
+                let mut local = env.clone();
+                for field in &arm.fields {
+                    local.insert(&field.name, NameRole::Parameter);
+                }
+                resolve(&arm.body, &local, roles, false);
+            }
+        }
         Form::Record(record) => {
             for method in &record.methods {
                 resolve_method(method, env, roles);
@@ -140,10 +163,14 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             NameRole::Function => "function",
             NameRole::PatternDelimiter
             | NameRole::OptionalDelimiter
-            | NameRole::SingleFieldDelimiter => return None,
+            | NameRole::CompactFieldGroup
+            | NameRole::FieldSeparator
+            | NameRole::FieldGroup => return None,
+            NameRole::FieldEquals => "operator",
             NameRole::MethodOperator => "operator",
             NameRole::Keyword => "keyword",
             NameRole::Type => "type",
+            NameRole::Variant => "enumMember",
         });
     }
     Some(match t.kind {
@@ -167,7 +194,7 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
         Kind::Symbol
             if matches!(
                 t.text,
-                "=" | "=>" | "->" | "+" | "&" | "::" | "@" | "?" | "..."
+                "=" | "=>" | "->" | "+" | "&" | "::" | "@" | "?" | "..." | ".."
             ) =>
         {
             "operator"
@@ -201,12 +228,34 @@ pub fn full(source: &str, augments_syntax: bool) -> Vec<usize> {
         roles.insert(start, role);
     });
     if let Ok(file) = file {
-        for interface in file.interfaces.values() {
-            for method in &interface.methods {
-                resolve_method(method, &BTreeMap::new(), &mut roles);
+        let mut env = BTreeMap::new();
+        // An imported type may be an enum. A value binding shadows its editor
+        // role here, while the checker reports any ambiguous constructor use.
+        env.extend(file.imports.iter().flat_map(|import| {
+            import
+                .names
+                .iter()
+                .map(|name| (name.name.as_str(), NameRole::Type))
+        }));
+        loop {
+            let before = env.len();
+            for (name, ty) in &file.aliases {
+                if matches!(ty.form, TypeForm::Enum(_))
+                    || matches!(&ty.form, TypeForm::Name(alias) if env.contains_key(alias.as_str()))
+                {
+                    env.insert(name.as_str(), NameRole::Type);
+                }
+            }
+            if env.len() == before {
+                break;
             }
         }
-        resolve(&file.body, &BTreeMap::new(), &mut roles, false);
+        for interface in file.interfaces.values() {
+            for method in &interface.methods {
+                resolve_method(method, &env, &mut roles);
+            }
+        }
+        resolve(&file.body, &env, &mut roles, false);
     }
 
     let mut data = Vec::new();

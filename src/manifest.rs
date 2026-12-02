@@ -23,6 +23,8 @@ pub struct Manifest {
 pub struct Info {
     pub name: Option<String>,
     pub version: Option<String>,
+    #[serde(default)]
+    pub discover: Vec<String>,
 }
 #[derive(Clone, Default, Deserialize)]
 pub struct Export {
@@ -54,7 +56,7 @@ pub fn read(path: &Path, buffers: &Buffers) -> Result<Manifest> {
     let source = modules::source(buffers, path)?;
     let file = parser::parse(&source)?;
     let mut stack = BTreeSet::from([path.to_owned()]);
-    let value = emit(&file.body, path, buffers, &mut stack, true);
+    let value = emit_file(&file, path, buffers, &mut stack, true);
     // Discard Nix string context on serialization and retain local paths as paths
     // in the checkout, rather than copying path-valued descriptors into the store.
     let expr = format!(
@@ -88,15 +90,40 @@ pub fn read(path: &Path, buffers: &Buffers) -> Result<Manifest> {
         .map_err(|e| Error::at(0..0, format!("invalid package metadata: {e}")))
 }
 
-fn emit(
-    e: &Expr,
+fn emit_file(
+    file: &File,
     path: &Path,
     buffers: &Buffers,
     stack: &mut BTreeSet<PathBuf>,
     manifest: bool,
 ) -> String {
+    let mut enums = BTreeSet::new();
+    loop {
+        let before = enums.len();
+        for (name, declaration) in &file.aliases {
+            if matches!(declaration.form, TypeForm::Enum(_))
+                || matches!(&declaration.form, TypeForm::Name(alias) if enums.contains(alias))
+            {
+                enums.insert(name.clone());
+            }
+        }
+        if enums.len() == before {
+            break;
+        }
+    }
+    emit(&file.body, path, buffers, stack, &enums, manifest)
+}
+
+fn emit(
+    e: &Expr,
+    path: &Path,
+    buffers: &Buffers,
+    stack: &mut BTreeSet<PathBuf>,
+    enums: &BTreeSet<String>,
+    manifest: bool,
+) -> String {
     use Form::*;
-    let mut sub = |v: &Expr| emit(v, path, buffers, stack, false);
+    let mut sub = |v: &Expr| emit(v, path, buffers, stack, enums, false);
     let fail = |why: &str| format!("(throw {})", quote(&format!("{}: {why}", path.display())));
     match &e.form {
         Unit => "null".into(),
@@ -121,7 +148,7 @@ fn emit(
             }
             let result = modules::source(buffers, &target)
                 .and_then(|s| parser::parse(&s))
-                .map(|f| emit(&f.body, &target, buffers, stack, false))
+                .map(|f| emit_file(&f, &target, buffers, stack, false))
                 .unwrap_or_else(|err| fail(&err.message));
             stack.remove(&target);
             result
@@ -141,6 +168,46 @@ fn emit(
             }
             s.push_str(delim);
             s
+        }
+        Variant(_, tag, fields) => {
+            let mut nix = format!("{{ __tag = {}; ", quote(&tag.name));
+            for (key, value) in fields {
+                nix.push_str(&format!("{} = {}; ", quote(&key[0].name), sub(value)));
+            }
+            nix.push('}');
+            nix
+        }
+        Match(target, arms) => {
+            let mut cases = Vec::new();
+            let mut fallback = fail("no match arm for manifest enum value");
+            for arm in arms {
+                if let Some((_, tag)) = &arm.variant {
+                    let condition = format!("yaxMatch.__tag == {}", quote(&tag.name));
+                    let bindings = arm
+                        .fields
+                        .iter()
+                        .map(|field| {
+                            format!("yax_{} = yaxMatch.{}; ", field.name, quote(&field.name))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("");
+                    let body = sub(&arm.body);
+                    let body = if bindings.is_empty() {
+                        body
+                    } else {
+                        format!("(let {bindings}in {body})")
+                    };
+                    cases.push(format!("if {condition} then {body} else "));
+                } else {
+                    fallback = sub(&arm.body);
+                    break;
+                }
+            }
+            let target = sub(target);
+            format!(
+                "(let yaxMatch = {target}; in builtins.seq yaxMatch.__tag ({}{fallback}))",
+                cases.join("")
+            )
         }
         Record(r) => {
             let mut s = "{ ".to_owned();
@@ -187,7 +254,7 @@ fn emit(
                 .join("");
             format!(
                 "(let {vars} in {})",
-                emit(body, path, buffers, stack, manifest)
+                emit(body, path, buffers, stack, enums, manifest)
             )
         }
         Lambda(LambdaParam::Name(p), body) => format!("(yax_{}: {})", p.key.name, sub(body)),
@@ -212,6 +279,10 @@ fn emit(
             }
         }
         Select(v, k) => format!("({}).{}", sub(v), quote(&k.name)),
+        Method(v, k, MethodAccess::Unbound) if matches!(&v.form, Var(name) if enums.contains(name)) =>
+        {
+            format!("{{ __tag = {}; }}", quote(&k.name))
+        }
         Method(v, k, b) => {
             let v = sub(v);
             let method = format!("obj.__methods.{}", quote(&k.name));

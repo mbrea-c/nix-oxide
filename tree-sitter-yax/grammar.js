@@ -1,6 +1,7 @@
 // Keep expression and type syntax in step with src/parser.rs.
-const keywords = ['type', 'let', 'in', 'if', 'then', 'else', 'true', 'false', 'as', 'import'];
+const keywords = ['type', 'let', 'in', 'if', 'then', 'else', 'true', 'false', 'as', 'import', 'enum', 'match'];
 const commaList = rule => seq(rule, repeat(seq(',', rule)), optional(','));
+const members = rule => optional(seq(rule, repeat(seq(choice(',', ';'), rule)), optional(choice(',', ';'))));
 
 module.exports = grammar({
   name: 'yax',
@@ -12,28 +13,37 @@ module.exports = grammar({
   // A later arrow distinguishes a lambda head from a method selection,
   // grouped expression, or empty attribute set.
   conflicts: $ => [
+    [$._expression, $.enum_constructor],
+    [$._expression, $.constructor],
+    [$._key, $.parameter],
     [$._expression, $.parameter],
     [$.attribute_set, $.pattern],
+    [$.attribute_shorthand, $.parameter],
   ],
 
   rules: {
-    source_file: $ => seq(repeat(choice($.type_alias, $.interface_declaration, $.module_declaration, $.type_import)), optional($._expression)),
+    source_file: $ => seq(repeat(choice($.type_alias, $.interface_declaration, $.enum_declaration, $.module_declaration, $.type_import)), optional($._expression)),
 
     module_declaration: $ => seq(optional('pub'), 'mod', field('name', $.identifier), ';'),
     type_import: $ => seq(optional('pub'), 'import', 'type', '{', commaList($.type_name), '}', 'from', $.module_path, ';'),
     module_path: $ => seq(choice('pkg', 'input'), repeat(seq('::', $.identifier))),
 
-    type_alias: $ => seq(optional('pub'), 'type', field('name', $.identifier), '=', $._alias_type, ';'),
+    qualified_name: $ => seq($.identifier, repeat1(seq('::', $.identifier))),
+    _declaration_name: $ => choice($.identifier, $.qualified_name),
+    type_alias: $ => seq(optional('pub'), 'type', field('name', $._declaration_name), '=', $._alias_type, ';'),
     interface_declaration: $ => seq(
-      optional('pub'), 'interface', field('name', $.identifier),
+      optional('pub'), 'interface', field('name', $._declaration_name),
       optional(seq('extends', $.type_name, repeat(seq(',', $.type_name)))),
-      '{', repeat(choice($.interface_field, $.interface_method)), '}',
+      '{', members(choice($.interface_field, $.interface_method)), '}',
     ),
-    interface_field: $ => seq(field('name', $._key), ':', $._type, ';'),
+    interface_field: $ => seq(field('name', $._key), ':', $._type),
     interface_method: $ => seq(field('name', $._key), $.method_parameters, ':', $._type,
-      optional(seq('=', field('body', $._expression))), ';'),
+      optional(seq('=', field('body', $._expression)))),
     method_definition: $ => seq(field('name', $._key), $.method_parameters,
-      optional(seq(':', $._type)), '=', field('body', $._expression), ';'),
+      optional(seq(':', $._type)), '=', field('body', $._expression)),
+    enum_declaration: $ => seq(optional('pub'), 'enum', field('name', $._declaration_name),
+      '{', members($.enum_variant), '}'),
+    enum_variant: $ => seq(field('name', $.identifier), optional(seq('{', members($.type_field), '}'))),
     method_parameters: $ => seq('(', 'self', repeat(seq(',', $.parameter)), optional(','), ')'),
 
     type_name: $ => choice($.identifier, alias($._compact_arrow_domain, $.identifier)),
@@ -52,14 +62,24 @@ module.exports = grammar({
       $.identifier, $.integer, $.boolean, $.string, $.path, $.lookup_path,
       $.parenthesized_expression, $.list, $.attribute_set, $.constructor,
       $.lambda, $.let_expression, $.if_expression, $.import_expression,
-      $.call, $.selection, $.method_access, $.cast, $.addition,
+      $.call, $.selection, $.method_access, $.cast, $.addition, $.enum_constructor, $.match_expression,
     ),
     parenthesized_expression: $ => seq('(', $._expression, ')'),
     list: $ => seq('[', optional(commaList($._expression)), ']'),
-    attribute_set: $ => seq('{', repeat(choice($.attribute, $.method_definition)), '}'),
-    attribute: $ => seq($.attribute_path, '=', field('value', $._expression), ';'),
+    attribute_set: $ => seq('{', members(choice($.attribute, $.attribute_shorthand, $.method_definition)), '}'),
+    attribute: $ => seq($.attribute_path, choice(':', '='), field('value', $._expression)),
+    attribute_shorthand: $ => $.identifier,
     attribute_path: $ => seq($._key, repeat(seq('.', $._key))),
     constructor: $ => seq(field('type', $.identifier), $.attribute_set),
+    enum_constructor: $ => seq(field('type', $.identifier), '::',
+      field('variant', $.identifier), $.attribute_set),
+    match_expression: $ => prec.right(-1, seq('match', field('value', $._expression),
+      '{', members($.match_arm), '}')),
+    match_arm: $ => seq(choice('_', $.variant_pattern), '=>', field('body', $._expression)),
+    variant_pattern: $ => seq(field('type', $.identifier), '::', field('variant', $.identifier),
+      optional(seq('{', optional(choice(seq('..', optional(',')),
+        seq($.pattern_binding, repeat(seq(',', $.pattern_binding)), optional(seq(',', optional(seq('..', optional(',')))))))), '}'))),
+    pattern_binding: $ => $.identifier,
     _key: $ => choice($.string, $.identifier, alias(choice(...keywords), $.identifier)),
 
     lambda: $ => prec.right(-1, seq(

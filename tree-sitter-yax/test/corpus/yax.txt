@@ -296,3 +296,73 @@ pub type Parser = String->Port;
   (module_declaration (identifier))
   (type_import (type_name (identifier)) (module_path (identifier) (identifier)))
   (type_alias (identifier) (function_type (type_name (identifier)) (type_name (identifier)))))
+
+================================================================================
+Qualified enum exports, shorthand and matches
+================================================================================
+
+pub enum pkg::contracts::Target {
+  Local,
+  Ssh { host: String, port: Int },
+}
+let
+  remote = Target::Ssh { host, port: 2222 };
+in match remote {
+  Target::Local => { name: "localhost" },
+  Target::Ssh { host, .. } => { host },
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (enum_declaration
+    (qualified_name
+      (identifier)
+      (identifier)
+      (identifier))
+    (enum_variant
+      (identifier))
+    (enum_variant
+      (identifier)
+      (type_field
+        (identifier)
+        (type_name
+          (identifier)))
+      (type_field
+        (identifier)
+        (type_name
+          (identifier)))))
+  (let_expression
+    (binding
+      (identifier)
+      (enum_constructor
+        (identifier)
+        (identifier)
+        (attribute_set
+          (attribute_shorthand
+            (identifier))
+          (attribute
+            (attribute_path
+              (identifier))
+            (integer)))))
+    (match_expression
+      (identifier)
+      (match_arm
+        (variant_pattern
+          (identifier)
+          (identifier))
+        (attribute_set
+          (attribute
+            (attribute_path
+              (identifier))
+            (string
+              (string_content)))))
+      (match_arm
+        (variant_pattern
+          (identifier)
+          (identifier)
+          (pattern_binding
+            (identifier)))
+        (attribute_set
+          (attribute_shorthand
+            (identifier)))))))

@@ -1,0 +1,14 @@
+pub interface pkg::contracts::ssh::SshOptions {
+  enabled: Bool,
+  port: Int,
+}
+
+(options: SshOptions, { lib, pkgs, ... }) => {
+  config: lib.mkIf(
+    options.enabled,
+    {
+      services.openssh.ports: [options.port],
+      environment.systemPackages: [pkgs.openssh],
+    }
+  ),
+}

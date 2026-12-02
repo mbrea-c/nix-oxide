@@ -70,6 +70,21 @@ fn uses(expr: &Expr, scope: &Scope, paths: &mut Paths) {
             }
             uses(body, &local, paths);
         }
+        Form::Variant(_, _, fields) => {
+            for (_, value) in fields {
+                uses(value, scope, paths);
+            }
+        }
+        Form::Match(target, arms) => {
+            uses(target, scope, paths);
+            for arm in arms {
+                let mut local = scope.clone();
+                for field in &arm.fields {
+                    local.remove(&field.name);
+                }
+                uses(&arm.body, &local, paths);
+            }
+        }
         Form::Record(r) => {
             for (_, v) in &r.fields {
                 uses(v, scope, paths)

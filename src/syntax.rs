@@ -37,10 +37,19 @@ pub enum Type {
         open: bool,
     },
     Function(Box<Type>, Box<Type>),
+    Enum(EnumType),
 }
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EnumType {
+    pub id: String,
+    pub name: String,
+    pub variants: BTreeMap<String, BTreeMap<String, Type>>,
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Enum(ty) => f.write_str(&ty.name),
             Self::Receiver => f.write_str("Self"),
             Self::List(t) => write!(f, "List<{t}>"),
             Self::Function(a, b) => write!(f, "({a}) -> {b}"),
@@ -79,6 +88,7 @@ pub struct Annotation {
 pub enum TypeForm {
     Receiver,
     Name(String),
+    Enum(EnumDecl),
     Unit,
     Function(Box<Annotation>, Box<Annotation>),
     Intersection(Vec<Annotation>),
@@ -128,10 +138,24 @@ pub struct Record {
     pub methods: Vec<Method>,
 }
 
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub id: String,
+    pub name: String,
+    pub variants: BTreeMap<String, BTreeMap<String, Annotation>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PublicPath {
+    pub segments: Vec<String>,
+    pub span: Span,
+}
+
 #[derive(Debug)]
 pub struct File {
     pub modules: BTreeMap<String, bool>,
     pub public: std::collections::BTreeSet<String>,
+    pub public_paths: BTreeMap<String, PublicPath>,
     pub imports: Vec<TypeImport>,
     pub type_only: bool,
     pub interfaces: BTreeMap<String, Interface>,
@@ -171,6 +195,15 @@ pub enum StringPart {
 }
 
 #[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub variant: Option<(AttributeKey, AttributeKey)>,
+    pub fields: Vec<AttributeKey>,
+    pub open: bool,
+    pub span: Span,
+    pub body: Expr,
+}
+
+#[derive(Clone, Debug)]
 pub enum Form {
     Unit,
     Int(i64),
@@ -184,6 +217,8 @@ pub enum Form {
     Var(String),
     List(Vec<Expr>),
     Record(Record),
+    Variant(AttributeKey, AttributeKey, Fields),
+    Match(Box<Expr>, Vec<MatchArm>),
     Method(Box<Expr>, AttributeKey, MethodAccess),
     Let(Vec<(String, Expr)>, Box<Expr>),
     Lambda(LambdaParam, Box<Expr>),

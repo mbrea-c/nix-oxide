@@ -393,6 +393,19 @@ impl Graph {
             let node = &self.nodes[id];
             let mut context = Context {
                 root: Some(node.root.clone()),
+                instance: id.clone(),
+                discovery_roots: node
+                    .package
+                    .as_ref()
+                    .unwrap()
+                    .package
+                    .discover
+                    .iter()
+                    .map(|path| {
+                        let path = absolute(&node.root.join(path));
+                        path.strip_prefix(&node.root).unwrap_or(&path).to_owned()
+                    })
+                    .collect(),
                 ..Default::default()
             };
             for (name, original) in &node.originals {
@@ -424,8 +437,9 @@ impl Graph {
                                 &modules::source(buffers, &path).map_err(|e| e.message)?,
                             )
                             .map_err(|e| e.message)?;
-                            let types = check::declared_types(&f, Default::default())
-                                .map_err(|e| e.message)?;
+                            let types =
+                                check::declared_types(&f, &path, &context, Default::default())
+                                    .map_err(|e| e.message)?;
                             api.outputs = types
                                 .get("Outputs")
                                 .cloned()
@@ -445,12 +459,14 @@ impl Graph {
                             if api.version != 1 {
                                 return Err("unsupported trusted interface version".into());
                             }
+                            api.scope_serialized_enums(child);
                         }
                     }
                     api
                 };
                 context.inputs.insert(name.clone(), api);
             }
+            context.index(buffers).map_err(|e| e.message)?;
             if !id.is_empty() || include_root {
                 apis.insert(
                     id.clone(),
@@ -487,21 +503,33 @@ impl Graph {
 fn check_package(ctx: &Context, buffers: &Buffers) -> Result<Api> {
     let mut project = Project::new(buffers);
     project.context = ctx.clone();
-    let mut modules = BTreeMap::new();
-    for (name, path, public) in ctx.module_files(buffers).map_err(|e| e.message)? {
+    let mut modules = ctx
+        .public_modules
+        .iter()
+        .map(|name| (name.clone(), check::Types::new()))
+        .collect::<BTreeMap<_, _>>();
+    let mut cached = BTreeMap::new();
+    for path in &ctx.files {
         project
-            .load(&path, &path.with_extension("nix"))
+            .load(path, &path.with_extension("nix"))
             .map_err(|d| d.render())?;
-        if public {
-            let src = modules::source(buffers, &path).map_err(|e| e.message)?;
+    }
+    for (qualified, site) in &ctx.exports {
+        let path = &site.path;
+        if !cached.contains_key(path) {
+            let src = modules::source(buffers, path).map_err(|e| e.message)?;
             let f = parser::parse(&src).map_err(|e| e.message)?;
             let imports = ctx
-                .imported(&f, &path, buffers, &mut BTreeSet::new())
+                .imported(&f, path, buffers, &mut BTreeSet::new())
                 .map_err(|e| e.message)?;
-            let mut types = check::declared_types(&f, imports).map_err(|e| e.message)?;
-            types.retain(|name, _| f.public.contains(name));
-            modules.insert(name, types);
+            let types = check::declared_types(&f, path, ctx, imports).map_err(|e| e.message)?;
+            cached.insert(path, types);
         }
+        let (name, namespace) = qualified.split_last().unwrap();
+        modules
+            .entry(namespace.join("::"))
+            .or_default()
+            .insert(name.clone(), cached[path][name].clone());
     }
     let ty = &project.files[&ctx.root.as_ref().unwrap().join("package.yax")].ty;
     if let Type::Record(r) = ty

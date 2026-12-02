@@ -15,11 +15,116 @@ pub struct Api {
     pub requires: BTreeMap<String, Type>,
 }
 
+impl Api {
+    pub fn scope_serialized_enums(&mut self, input: &str) {
+        fn scope(ty: &mut Type, input: &str) {
+            match ty {
+                Type::Enum(ty) => {
+                    ty.id = format!("nix:{input}:{}", ty.id);
+                    for field in ty
+                        .variants
+                        .values_mut()
+                        .flat_map(|fields| fields.values_mut())
+                    {
+                        scope(field, input);
+                    }
+                }
+                Type::Function(a, r) => {
+                    scope(a, input);
+                    scope(r, input);
+                }
+                Type::List(item) => scope(item, input),
+                Type::Record(fields) | Type::Pattern { fields, .. } => {
+                    for field in fields.values_mut() {
+                        scope(field, input);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        scope(&mut self.outputs, input);
+        for ty in self
+            .modules
+            .values_mut()
+            .flat_map(|types| types.values_mut())
+            .chain(self.requires.values_mut())
+        {
+            scope(ty, input);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Context {
     pub root: Option<PathBuf>,
     pub inputs: BTreeMap<String, Api>,
     pub originals: BTreeMap<String, Api>,
+    pub instance: String,
+    pub discovery_roots: Vec<PathBuf>,
+    pub files: BTreeSet<PathBuf>,
+    pub exports: BTreeMap<Vec<String>, ExportSite>,
+    pub public_modules: BTreeSet<String>,
+}
+
+#[derive(Clone)]
+pub struct ExportSite {
+    pub path: PathBuf,
+    pub span: Span,
+}
+
+fn discovery_files(root: &Path, dirs: &[PathBuf], buffers: &Buffers) -> Result<BTreeSet<PathBuf>> {
+    let describe = |p: &Path, e: std::io::Error| Error::at(0..0, format!("{}: {e}", p.display()));
+    let mut files = BTreeSet::new();
+    let mut pending = Vec::new();
+    for dir in dirs {
+        let target = absolute(&root.join(dir));
+        if !target.starts_with(root) || !target.is_dir() {
+            return Err(Error::at(
+                0..0,
+                format!(
+                    "discovery root {} must be a directory inside the package",
+                    dir.display()
+                ),
+            ));
+        }
+        if package_root(&target.join("_")) != Some(root) {
+            return Err(Error::at(
+                0..0,
+                format!(
+                    "discovery root {} belongs to another package",
+                    dir.display()
+                ),
+            ));
+        }
+        pending.push(target);
+    }
+    let mut visited = BTreeSet::new();
+    while let Some(dir) = pending.pop() {
+        if !visited.insert(dir.clone()) || (dir != root && dir.join("package.yax").is_file()) {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir).map_err(|e| describe(&dir, e))? {
+            let entry = entry.map_err(|e| describe(&dir, e))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| describe(&path, e))?;
+            if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+                pending.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "yax") {
+                files.insert(path);
+            }
+        }
+        files.extend(
+            buffers
+                .keys()
+                .filter(|path| {
+                    path.parent() == Some(dir.as_path())
+                        && path.extension().is_some_and(|ext| ext == "yax")
+                })
+                .cloned(),
+        );
+    }
+    Ok(files)
 }
 
 pub fn package_root(path: &Path) -> Option<&Path> {
@@ -84,6 +189,103 @@ fn child(root: &Path, module: &[String]) -> PathBuf {
 }
 
 impl Context {
+    pub fn index(&mut self, buffers: &Buffers) -> Result<()> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let mounts = self
+            .module_files(buffers)?
+            .into_iter()
+            .map(|(name, path, public)| (path, (name, public)))
+            .collect::<BTreeMap<_, _>>();
+        self.public_modules = mounts
+            .values()
+            .filter_map(|(name, public)| public.then_some(name.clone()))
+            .collect();
+        let discovered = discovery_files(root, &self.discovery_roots, buffers)?;
+        self.files = mounts
+            .keys()
+            .cloned()
+            .chain(discovered.iter().cloned())
+            .collect();
+        self.exports.clear();
+        let location = |site: &ExportSite| {
+            let (line, col) = source(buffers, &site.path)
+                .ok()
+                .filter(|text| text.is_char_boundary(site.span.start))
+                .map(|text| crate::project::position(&text, site.span.start))
+                .unwrap_or_default();
+            format!("{}:{}:{}", site.path.display(), line + 1, col + 1)
+        };
+        for path in &self.files {
+            let file = parse_module(buffers, path, &(0..0))?;
+            let mount = mounts.get(path);
+            for entry in file.public_paths.values() {
+                let segments = if entry.segments.len() > 1 && entry.segments[0] == "pkg" {
+                    if !discovered.contains(path) && !mount.is_some_and(|(_, public)| *public) {
+                        continue;
+                    }
+                    entry.segments[1..].to_vec()
+                } else if let Some((name, public)) = mount {
+                    if !public {
+                        continue;
+                    }
+                    name.split("::")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .chain(entry.segments.iter().cloned())
+                        .collect()
+                } else {
+                    let site = ExportSite {
+                        path: path.clone(),
+                        span: entry.span.clone(),
+                    };
+                    return Err(Error::at(
+                        0..0,
+                        format!(
+                            "{}: discovered public declarations require a pkg:: prefix",
+                            location(&site)
+                        ),
+                    ));
+                };
+                let site = ExportSite {
+                    path: path.clone(),
+                    span: entry.span.clone(),
+                };
+                if let Some(other) = self.exports.get(&segments) {
+                    return Err(Error::at(
+                        0..0,
+                        format!(
+                            "duplicate public type pkg::{} at {} and {}",
+                            segments.join("::"),
+                            location(other),
+                            location(&site)
+                        ),
+                    ));
+                }
+                self.exports.insert(segments, site);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn enum_id(&self, path: &Path, name: &str) -> String {
+        if let Some((api, _)) = self
+            .exports
+            .iter()
+            .find(|(api, site)| api.last().is_some_and(|last| last == name) && site.path == path)
+        {
+            format!("{}:pkg::{}", self.instance, api.join("::"))
+        } else {
+            let local = self
+                .root
+                .as_deref()
+                .and_then(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path);
+            format!("{}:{}::{name}", self.instance, local.display())
+        }
+    }
+
     pub fn input_types(&self) -> Types {
         let mut types: Types = self
             .inputs
@@ -102,63 +304,76 @@ impl Context {
         active: &mut BTreeSet<PathBuf>,
     ) -> Result<Types> {
         let mut imported = Types::new();
+        let mut providers = BTreeMap::new();
         for item in &file.imports {
             let fail = |m: String| Error::at(item.span.clone(), m);
-            let types = if item.path[0] == "input" {
-                let api = self
-                    .inputs
-                    .get(&item.path[1])
-                    .ok_or_else(|| fail(format!("no typed input {}", item.path[1])))?;
-                api.modules
-                    .get(&item.path[2..].join("::"))
-                    .cloned()
-                    .ok_or_else(|| {
-                        fail(format!("unknown public module {}", item.path.join("::")))
-                    })?
-            } else {
-                let root = package_root(path)
-                    .or(self.root.as_deref())
-                    .ok_or_else(|| fail("pkg:: requires package.yax".into()))?;
-                let module = &item.path[1..];
-                let mut target = root.join("package.yax");
-                for (i, name) in module.iter().enumerate() {
-                    let parent = parse_module(buffers, &target, &item.span)?;
-                    let public = parent
-                        .modules
-                        .get(name)
-                        .ok_or_else(|| fail(format!("undeclared module {name}")))?;
-                    if !public
-                        && i != 0
-                        && path != target
-                        && !path.starts_with(target.with_extension(""))
-                    {
-                        return Err(fail(format!("private module {name}")));
-                    }
-                    target = child(root, &module[..=i]);
-                }
-                if !active.insert(target.clone()) || target == path {
-                    return Err(fail(format!(
-                        "cyclic type import through {}",
-                        target.display()
-                    )));
-                }
-                let provider = parse_module(buffers, &target, &item.span)?;
-                let mut types = declared_types(
-                    &provider,
-                    self.imported(&provider, &target, buffers, active)
-                        .map_err(|e| fail(format!("{}: {}", target.display(), e.message)))?,
-                )
-                .map_err(|e| fail(format!("{}: {}", target.display(), e.message)))?;
-                if !path.starts_with(target.with_extension(""))
-                    && target != root.join("package.yax")
-                {
-                    types.retain(|name, _| provider.public.contains(name));
-                }
-                active.remove(&target);
-                types
-            };
             for name in &item.names {
-                let ty = types.get(&name.name).ok_or_else(|| {
+                let ty = if item.path[0] == "input" {
+                    let api = self
+                        .inputs
+                        .get(&item.path[1])
+                        .ok_or_else(|| fail(format!("no typed input {}", item.path[1])))?;
+                    api.modules
+                        .get(&item.path[2..].join("::"))
+                        .ok_or_else(|| {
+                            fail(format!("unknown public module {}", item.path.join("::")))
+                        })?
+                        .get(&name.name)
+                        .cloned()
+                } else {
+                    let root = package_root(path)
+                        .or(self.root.as_deref())
+                        .ok_or_else(|| fail("pkg:: requires package.yax".into()))?;
+                    let module = &item.path[1..];
+                    let mut qualified = module.to_vec();
+                    qualified.push(name.name.clone());
+                    let site = self.exports.get(&qualified);
+                    let mut target = root.join("package.yax");
+                    if let Some(site) = site {
+                        target = site.path.clone();
+                    } else {
+                        for (i, part) in module.iter().enumerate() {
+                            let parent = parse_module(buffers, &target, &item.span)?;
+                            let public = parent
+                                .modules
+                                .get(part)
+                                .ok_or_else(|| fail(format!("undeclared module {part}")))?;
+                            if !public
+                                && i != 0
+                                && path != target
+                                && !path.starts_with(target.with_extension(""))
+                            {
+                                return Err(fail(format!("private module {part}")));
+                            }
+                            target = child(root, &module[..=i]);
+                        }
+                    }
+                    if !providers.contains_key(&target) {
+                        if target == path || !active.insert(target.clone()) {
+                            return Err(fail(format!(
+                                "cyclic type import through {}",
+                                target.display()
+                            )));
+                        }
+                        let provider = parse_module(buffers, &target, &item.span)?;
+                        let imported = self
+                            .imported(&provider, &target, buffers, active)
+                            .map_err(|e| fail(format!("{}: {}", target.display(), e.message)))?;
+                        let types = declared_types(&provider, &target, self, imported)
+                            .map_err(|e| fail(format!("{}: {}", target.display(), e.message)))?;
+                        active.remove(&target);
+                        providers.insert(target.clone(), (provider, types));
+                    }
+                    let (provider, types) = &providers[&target];
+                    let export = provider.public_paths.get(&name.name);
+                    let visible = site.is_some()
+                        || (export.is_none_or(|entry| entry.segments.len() == 1)
+                            && (path.starts_with(target.with_extension(""))
+                                || target == root.join("package.yax")
+                                || export.is_some()));
+                    visible.then(|| types.get(&name.name).cloned()).flatten()
+                };
+                let ty = ty.ok_or_else(|| {
                     Error::at(
                         name.span.clone(),
                         format!(
@@ -168,7 +383,7 @@ impl Context {
                         ),
                     )
                 })?;
-                imported.insert(name.name.clone(), ty.clone());
+                imported.insert(name.name.clone(), ty);
             }
         }
         Ok(imported)

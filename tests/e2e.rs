@@ -3,6 +3,7 @@ mod packages;
 mod prepare;
 mod protocol;
 mod support;
+mod tagged;
 
 use serde_json::json;
 use std::{fs, path::Path};
@@ -135,7 +136,7 @@ fn diagnostics_cover_parse_names_types_fields_and_cycles() {
         ("true.x", "cannot select"),
         ("1 as String", "expected String"),
         ("let x = 1; in\n bad", "entry.yax:2:2: unknown variable"),
-        ("{ unfinished = true }", "expected ';'"),
+        ("{ unfinished: true next: 1 }", "expected ',' or '}'"),
         ("import ./missing.nix", "missing Nix import"),
         ("42 43", "expected end of file"),
     ] {
@@ -242,7 +243,7 @@ fn formatting_wraps_calls_lambdas_and_lists_at_the_requested_display_width() {
 fn formatter_separates_top_level_items_by_one_blank_line() {
     let w = Workspace::new();
     let source = "type Port=Int;interface Host{port:Port;} # host\n\n\n# Configuration\nlet a=1;b=2;in{x=a;y=b;}";
-    let expected = "type Port = Int;\n\ninterface Host {\n  port: Port;\n} # host\n\n# Configuration\nlet\n  a = 1;\n  b = 2;\nin {\n  x = a;\n  y = b;\n}\n";
+    let expected = "type Port = Int;\n\ninterface Host {\n  port: Port,\n} # host\n\n# Configuration\nlet\n  a = 1;\n  b = 2;\nin {\n  x: a,\n  y: b,\n}\n";
     for input in [source, expected] {
         assert_eq!(ok(w.stdin(&["fmt", "-"], input.as_bytes())), expected);
     }
@@ -623,11 +624,11 @@ fn list_trailing_commas_follow_the_printed_layout() {
             "20",
             "[\n  1, # first\n  2, # last\n]\n",
         ),
-        ("[{ k=1; }]", "80", "[{ k = 1; }]\n"),
+        ("[{ k=1; }]", "80", "[{ k: 1 }]\n"),
         (
             "[{ k=1; other=2; }]",
             "80",
-            "[\n  {\n    k = 1;\n    other = 2;\n  },\n]\n",
+            "[\n  {\n    k: 1,\n    other: 2,\n  },\n]\n",
         ),
         ("[obj:f,]", "7", "[obj:f]\n"),
         (
@@ -650,45 +651,46 @@ fn single_field_attribute_sets_fit_in_bindings_and_calls() {
     let fmt =
         |src: &str, width: &str| ok(w.stdin(&["fmt", "--max-width", width, "-"], src.as_bytes()));
     let src = "{root=den.lib.resolveEntity(\"host\",{\nhost=host;\n});ctx={\nhost=host;\n};}";
-    let flat = "{\n  root = den.lib.resolveEntity(\"host\", { host = host; });\n  ctx = { host = host; };\n}\n";
-    let wrapped_call = "{\n  root = den.lib.resolveEntity(\n    \"host\",\n    { host = host; }\n  );\n  ctx = { host = host; };\n}\n";
+    let flat =
+        "{\n  root: den.lib.resolveEntity(\"host\", { host: host }),\n  ctx: { host: host },\n}\n";
+    let wrapped_call = "{\n  root: den.lib.resolveEntity(\n    \"host\",\n    { host: host }\n  ),\n  ctx: { host: host },\n}\n";
     for (input, width, expected) in [
-        (src, "57", flat),
-        (src, "56", wrapped_call),
+        (src, "54", flat),
+        (src, "53", wrapped_call),
         (
             "{ctx={host=host;};a=0;}",
-            "24",
-            "{\n  ctx = {\n    host = host;\n  };\n  a = 0;\n}\n",
+            "21",
+            "{\n  ctx: {\n    host: host,\n  },\n  a: 0,\n}\n",
         ),
         (
             "{host=host; # keep\n}",
             "120",
-            "{\n  host = host; # keep\n}\n",
+            "{\n  host: host, # keep\n}\n",
         ),
         (
             "{host=let x=1; in x;}",
             "120",
-            "{\n  host = let\n    x = 1;\n  in x;\n}\n",
+            "{\n  host: let\n    x = 1;\n  in x,\n}\n",
         ),
         (
             "{ nested.foo={x=1;}; }",
             "120",
-            "{ nested.foo = { x = 1; }; }\n",
+            "{ nested.foo: { x: 1 } }\n",
         ),
         (
             "{ x={a=1; b=2;}; }",
             "120",
-            "{\n  x = {\n    a = 1;\n    b = 2;\n  };\n}\n",
+            "{\n  x: {\n    a: 1,\n    b: 2,\n  },\n}\n",
         ),
-        ("Host {port=2;}", "120", "Host { port = 2; }\n"),
+        ("Host {port=2;}", "120", "Host { port: 2 }\n"),
         (
             "{ f(self): Int = 3; }",
             "120",
-            "{\n  f(self): Int = 3;\n}\n",
+            "{\n  f(self): Int = 3,\n}\n",
         ),
-        ("[1,{x=1;}]", "12", "[\n  1,\n  {\n    x = 1;\n  },\n]\n"),
-        ("{x=\"界\";}", "13", "{ x = \"界\"; }\n"),
-        ("{x=\"界\";}", "12", "{\n  x = \"界\";\n}\n"),
+        ("[1,{x=1;}]", "10", "[\n  1,\n  {\n    x: 1,\n  },\n]\n"),
+        ("{x=\"界\";}", "11", "{ x: \"界\" }\n"),
+        ("{x=\"界\";}", "10", "{\n  x: \"界\",\n}\n"),
     ] {
         let actual = fmt(input, width);
         assert_eq!(actual, expected, "{input} at width {width}");

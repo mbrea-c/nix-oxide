@@ -11,7 +11,7 @@
   "locals": {
     "policy": {
       "path": "./policy",
-      "nar_hash": "sha256-iJQoUDkOQKHyh8ghxJi0rZIuQ1dIUbKGn4+P4tmVpsE="
+      "nar_hash": "sha256-TYBzQSfNrdfjs+X2Gs0GDqCSmY9uuF6Yd+aJRqouVSQ="
     }
   },
   "nix": {

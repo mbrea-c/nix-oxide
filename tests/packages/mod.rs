@@ -2,7 +2,7 @@ use crate::support::{Workspace, fails, ok, run};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-fn eval(dir: &Path, ref_: &str, attr: &str) -> Value {
+pub(super) fn eval(dir: &Path, ref_: &str, attr: &str) -> Value {
     let text = ok(run(
         dir,
         "nix",

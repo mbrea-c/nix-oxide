@@ -1,4 +1,0 @@
-pub interface SshOptions {
-  enabled: Bool;
-  port: Int;
-}

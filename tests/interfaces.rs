@@ -147,7 +147,7 @@ fn formatter_preserves_selectors_annotations_and_top_level_item_boundaries() {
     w.write("entry.yax", source);
     ok(w.cli(&["fmt", "entry.yax"]));
     let formatted = w.read("entry.yax");
-    assert!(formatted.contains("type N = Int;\n\ninterface A {\n  v: N;\n  f(self, x: N): N = self.v + x;\n}\n\ninterface B extends A {}\n\nlet"),"{formatted}");
+    assert!(formatted.contains("type N = Int;\n\ninterface A {\n  v: N,\n  f(self, x: N): N = self.v + x,\n}\n\ninterface B extends A {}\n\nlet"),"{formatted}");
     assert!(formatted.contains("(a:f)(2)"));
     assert_eq!(ok(w.stdin(&["fmt", "-"], formatted.as_bytes())), formatted);
     ok(w.cli(&["compile", "entry.yax"]));

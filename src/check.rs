@@ -55,6 +55,7 @@ type Aliases = BTreeMap<String, Annotation>;
 pub(crate) type Types = BTreeMap<String, Type>;
 mod interfaces;
 mod patterns;
+mod tagged;
 use interfaces::{Defaults, interface_annotation, merge_shapes};
 
 fn resolve(
@@ -90,6 +91,23 @@ fn resolve(
                 .map(|(k, v)| Ok((k.clone(), resolve(v, aliases, cache, visiting)?)))
                 .collect::<Result<_>>()?,
         ),
+        TypeForm::Enum(decl) => Type::Enum(EnumType {
+            id: decl.id.clone(),
+            name: decl.name.clone(),
+            variants: decl
+                .variants
+                .iter()
+                .map(|(tag, fields)| {
+                    let types = fields
+                        .iter()
+                        .map(|(name, field)| {
+                            Ok((name.clone(), resolve(field, aliases, cache, visiting)?))
+                        })
+                        .collect::<Result<_>>()?;
+                    Ok((tag.clone(), types))
+                })
+                .collect::<Result<_>>()?,
+        }),
         TypeForm::Name(n) => match n.as_str() {
             "Int" => Type::Int,
             "Bool" => Type::Bool,
@@ -104,7 +122,10 @@ fn resolve(
                     .get(n)
                     .ok_or_else(|| Error::at(a.span.clone(), format!("unknown type {n}")))?;
                 if !visiting.insert(n.clone()) {
-                    return Err(Error::at(a.span.clone(), format!("cyclic type alias {n}")));
+                    return Err(Error::at(
+                        a.span.clone(),
+                        format!("cyclic type alias or enum {n}"),
+                    ));
                 }
                 let ty = resolve(def, aliases, cache, visiting)?;
                 visiting.remove(n);
@@ -287,6 +308,22 @@ fn guard(value: &str, ty: &Type, label: &str) -> String {
             out.push('}');
             ("isAttrs", out)
         }
+        Type::Enum(ty) => {
+            let mut cases = String::new();
+            for (tag, fields) in &ty.variants {
+                let variant = guard(
+                    "v",
+                    &Type::Record(fields.clone()),
+                    &format!("{label}.{tag}"),
+                );
+                cases.push_str(&format!("if tag == {} then {variant} else ", quote(tag)));
+            }
+            let message = quote(&format!("{label}: invalid __tag for {}", ty.name));
+            (
+                "isAttrs",
+                format!("let tag = v.__tag or null; in {cases}throw {message}"),
+            )
+        }
         Type::Function(arg, result) => {
             let argument = guard("arg", arg, &format!("{label} argument"));
             let body = guard(
@@ -369,6 +406,20 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
                 free_variables(v, names)
             }
         }
+        Variant(_, _, fields) => {
+            for (_, value) in fields {
+                free_variables(value, names);
+            }
+        }
+        Match(target, arms) => {
+            free_variables(target, names);
+            for arm in arms {
+                let mut local = BTreeSet::new();
+                free_variables(&arm.body, &mut local);
+                local.retain(|(name, _)| !arm.fields.iter().any(|field| field.name == *name));
+                names.extend(local);
+            }
+        }
         Record(record) => {
             for (_, v) in &record.fields {
                 free_variables(v, names);
@@ -447,8 +498,23 @@ fn binding_order(bindings: &[(String, Expr)]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
-pub fn declared_types(file: &File, mut imported: Types) -> Result<Types> {
+fn definitions(file: &File, path: &Path, context: &crate::modules::Context) -> Aliases {
     let mut definitions = file.aliases.clone();
+    for (name, annotation) in &mut definitions {
+        if let TypeForm::Enum(decl) = &mut annotation.form {
+            decl.id = context.enum_id(path, name);
+        }
+    }
+    definitions
+}
+
+pub fn declared_types(
+    file: &File,
+    path: &Path,
+    context: &crate::modules::Context,
+    mut imported: Types,
+) -> Result<Types> {
+    let mut definitions = definitions(file, path, context);
     for (name, interface) in &file.interfaces {
         definitions.insert(name.clone(), interface_annotation(interface));
     }
@@ -572,7 +638,7 @@ impl<'a> Checker<'a> {
         } else {
             None
         };
-        let mut definitions = file.aliases.clone();
+        let mut definitions = definitions(file, path, context);
         let mut defaults = Defaults::new();
         for (name, ty) in &imported {
             if matches!(ty, Type::Record(_)) {
@@ -762,7 +828,23 @@ impl<'a> Checker<'a> {
                 )
             }
             Record(record) => self.record(record, env, &e.span)?,
+            Variant(name, variant, fields) => self.variant(name, variant, fields, env)?,
+            Method(base, key, MethodAccess::Unbound)
+                if let Var(name) = &base.form
+                    && matches!(self.aliases.get(name), Some(Type::Enum(_))) =>
+            {
+                self.variant(
+                    &AttributeKey {
+                        name: name.clone(),
+                        span: base.span.clone(),
+                    },
+                    key,
+                    &Vec::new(),
+                    env,
+                )?
+            }
             Method(base, key, unbound) => self.select_method(base, key, *unbound, env)?,
+            Match(target, arms) => self.match_enum(target, arms, &e.span, env)?,
             Let(bindings, body) => {
                 let mut local = env.clone();
                 let mut out = std::string::String::from("(let ");

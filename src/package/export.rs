@@ -128,6 +128,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
         let mut project = Project::in_snapshot(&buffers, &dest);
         project.context = contexts[id].clone();
         project.context.root = Some(dest.clone());
+        project.context.index(&buffers).map_err(|e| e.message)?;
         let staged_api = check_package(&project.context, &buffers)?;
         if staged_api != apis[id] {
             return Err(format!(
@@ -309,7 +310,7 @@ pub fn publish(root: &Path, dest: &Path, verify: bool, explicit: bool) -> Result
     let dir = File::open(&dest).map_err(ioerr)?;
     dir.lock().map_err(ioerr)?;
     if !explicit && !prepared.publish {
-        return Err("set export.flake = true to publish with compile, or use yax export".into());
+        return Err("set export.flake: true to publish with compile, or use yax export".into());
     }
     let parts = [
         "yax-packages",

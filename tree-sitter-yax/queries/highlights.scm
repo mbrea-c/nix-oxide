@@ -6,18 +6,24 @@
 (escape_sequence) @string.escape
 [(path) (lookup_path)] @string.special.path
 
-["type" "interface" "extends"] @keyword.type
+["type" "interface" "extends" "enum"] @keyword.type
 ["pub" "mod" "from" "let" "in" "as"] @keyword
-["if" "then" "else"] @keyword.conditional
+["if" "then" "else" "match"] @keyword.conditional
 "import" @keyword.import
 ["=" "->" "=>" "+" "&" "?" "@"] @operator
 ["(" ")" "[" "]" "{" "}" "<" ">"] @punctuation.bracket
 ["." "," ";" ":"] @punctuation.delimiter
-"..." @punctuation.special
+["..." ".." "_"] @punctuation.special
 (method_access [":" "::"] @operator)
 
 (type_alias name: (identifier) @type.definition)
 (interface_declaration name: (identifier) @type.definition)
+(enum_declaration name: (identifier) @type.definition)
+(qualified_name (identifier) @type)
+(enum_variant name: (identifier) @constant)
+(enum_constructor type: (identifier) @type variant: (identifier) @constant)
+(variant_pattern type: (identifier) @type variant: (identifier) @constant)
+(pattern_binding (identifier) @variable.parameter)
 (constructor type: (identifier) @type)
 (type_name) @type
 ((type_name) @type.builtin

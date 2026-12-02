@@ -6,15 +6,25 @@ use unicode_width::UnicodeWidthStr;
 pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut tokens = lex(source)?;
     let mut optional_delimiters = BTreeSet::new();
-    let mut single_field_delimiters = BTreeSet::new();
+    let mut compact_fields = BTreeSet::new();
     let mut patterns = BTreeSet::new();
+    let mut fields = BTreeSet::new();
+    let mut field_equals = BTreeSet::new();
+    let mut field_separators = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
     let file = parse_tokens(tokens.clone(), &mut |offset, role| {
         if role == NameRole::OptionalDelimiter {
             optional_delimiters.insert(offset);
-        } else if role == NameRole::SingleFieldDelimiter {
-            single_field_delimiters.insert(offset);
+        } else if role == NameRole::CompactFieldGroup {
+            compact_fields.insert(offset);
+            fields.insert(offset);
+        } else if role == NameRole::FieldGroup {
+            fields.insert(offset);
+        } else if role == NameRole::FieldEquals {
+            field_equals.insert(offset);
+        } else if role == NameRole::FieldSeparator {
+            field_separators.insert(offset);
         } else if role == NameRole::PatternDelimiter {
             patterns.insert(offset);
         } else if role == NameRole::MethodOperator {
@@ -24,7 +34,27 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         }
     })?;
     tokens = whole_strings(source, tokens);
-    tokens.retain(|t| !optional_delimiters.contains(&t.span.start));
+    let mut normalized = Vec::with_capacity(tokens.len());
+    let mut next = "";
+    for mut token in tokens.into_iter().rev() {
+        let offset = token.span.start;
+        if optional_delimiters.contains(&offset)
+            || (field_separators.contains(&offset) && next == "}")
+        {
+            continue;
+        }
+        if field_equals.contains(&offset) {
+            token.text = ":";
+        } else if field_separators.contains(&offset) {
+            token.text = ",";
+        }
+        if token.kind != Kind::Comment {
+            next = token.text;
+        }
+        normalized.push(token);
+    }
+    normalized.reverse();
+    let tokens = normalized;
     let mut previous: Option<&Token> = None;
     let mut literal_newlines = BTreeSet::new();
     let mut out = String::new();
@@ -32,13 +62,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut newline = false;
     let mut between_items = false;
     let mut end = 0;
-    let sizes = group_widths(
-        &tokens,
-        &patterns,
-        &single_field_delimiters,
-        &selectors,
-        &names,
-    );
+    let sizes = group_widths(&tokens, &patterns, &compact_fields, &selectors, &names);
     let mut groups = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         if t.kind == Kind::Eof {
@@ -76,7 +100,8 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             && !previous.is_some_and(|p| selectors.contains(&p.span.start))
             && prev != "."
             && !matches!(next, "=" | "." | ":");
-        let closes_group = matches!(s, "}" | ")" | "]") && groups.last() == Some(&true);
+        let closes_group =
+            matches!(s, "}" | ")" | "]") && groups.last().is_some_and(|&(vertical, _)| vertical);
         let closes = closes_group || (s == "in" && is_keyword);
         if closes {
             indent = indent.saturating_sub(1)
@@ -104,7 +129,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         newline = false;
         match s {
             "(" | "[" | "<" | "{" => {
-                groups.push(vertical);
+                groups.push((vertical, fields.contains(&t.span.start)));
                 if vertical {
                     indent += 1;
                     newline = true;
@@ -117,15 +142,17 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
                 indent += 1;
                 newline = true
             }
-            ";" if !single_field_delimiters.contains(&t.span.start) => {
+            ";" => {
                 newline = true;
             }
-            "," if groups.last() == Some(&true) => newline = true,
+            "," if groups.last().is_some_and(|&(vertical, _)| vertical) => newline = true,
             _ => {}
         }
         // The next closing bracket belongs to the current list, even when
         // this token just closed a nested group. Emit the comma before comments.
-        if next == "]" && s != "[" && groups.last() == Some(&true) {
+        if (next == "]" && s != "[" && groups.last().is_some_and(|&(vertical, _)| vertical))
+            || (next == "}" && s != "{" && groups.last() == Some(&(true, true)))
+        {
             out.push(',');
         }
         if file.declaration_ends.binary_search(&t.span.end).is_ok() {
@@ -144,7 +171,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
 fn group_widths(
     tokens: &[Token<'_>],
     patterns: &BTreeSet<usize>,
-    single_field_delimiters: &BTreeSet<usize>,
+    compact_fields: &BTreeSet<usize>,
     selectors: &BTreeSet<usize>,
     names: &BTreeSet<usize>,
 ) -> Vec<Option<usize>> {
@@ -184,12 +211,12 @@ fn group_widths(
         }
         if t.kind == Kind::Comment
             || t.text.contains('\n')
-            || (t.text == ";" && !single_field_delimiters.contains(&t.span.start))
+            || t.text == ";"
             || (t.text == "let" && !names.contains(&t.span.start))
             || (prev == "{"
                 && t.text != "}"
                 && !patterns.contains(&tokens[i - 1].span.start)
-                && !single_field_delimiters.contains(&tokens[i - 1].span.start))
+                && !compact_fields.contains(&tokens[i - 1].span.start))
         {
             hard_breaks += 1;
         }
@@ -376,7 +403,7 @@ fn needs_space(prev: &str, cur: &str) -> bool {
     if cur == "(" {
         return matches!(
             prev,
-            "=" | "=>" | "in" | "let" | "then" | "else" | "if" | "," | "+" | "?"
+            "=" | ":" | "=>" | "in" | "let" | "then" | "else" | "if" | "match" | "," | "+" | "?"
         );
     }
     true

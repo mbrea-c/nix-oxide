@@ -47,10 +47,10 @@ nix eval --offline --json "$ref#nixosModules.default.services.openssh"
 ```
 
 The result is `{"enable":true,"ports":[2222]}`. Changing the policy call to
-`policy.lib.ssh({ enabled = true; port = "2222"; })` produces an error at the
+`policy.lib.ssh({ enabled: true, port: "2222" })` produces an error at the
 string in the fleet source. A Nix-only consumer can use the release produced
 by `yax export examples/fleet -o release` as an ordinary flake input.
-[Fleet](examples/fleet/package.yax) · [Contracts](examples/fleet/policy/contracts/ssh.yax) · [Nix inventory](examples/fleet/inventory/flake.nix)
+[Fleet](examples/fleet/package.yax) · [Service and its public contract](examples/fleet/policy/modules/service.yax) · [Nix inventory](examples/fleet/inventory/flake.nix)
 
 For a single-file migration, try the legacy example. It imports settings from a
 hand-written Nix file, checks the port, and adds an offset.
@@ -68,13 +68,13 @@ function.
 
 ```text
 interface Options {
-  enabled: Bool;
-  port: Int;
+  enabled: Bool,
+  port: Int,
 }
 
 options: Options => {
-  services.openssh.enable = options.enabled;
-  services.openssh.ports = [options.port];
+  services.openssh.enable: options.enabled,
+  services.openssh.ports: [options.port],
 }
 ```
 
@@ -84,8 +84,11 @@ options: Options => {
   Use `type` to alias existing types, as in `type Port = Int;`,
   `type Hosts = List<Host>;`, or `type View = Named & Ports;`. Aliases are
   file-local and can refer to later declarations.
-- **Values.** Use records with dotted or quoted keys, comma-separated lists,
-  relative paths, integer addition, and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
+- **Values.** Write fields as `field: value` and separate them with commas.
+  `{ host }` is shorthand for `{ host: host }`. Records support dotted and
+  quoted keys. The parser still accepts `field = value;` during migration and
+  `yax fmt` rewrites it. Use comma-separated lists, relative paths, integer addition,
+  and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
 - **Strings.** `"hello ${name}"` interpolates an Yax expression. Double-quoted strings
   accept JSON escapes and `\${name}` produces literal `${name}`. Indented multiline
   strings use Nix's `'' … ''` delimiters and indentation rules. Within them,
@@ -130,6 +133,33 @@ options: Options => {
   demands them. A record field or list element can be checked individually.
   Reading the SSH port leaves unrelated settings unevaluated.
 
+### Enums and matches
+
+```yax
+enum DeployTarget {
+  Local,
+  Ssh { host: String, port: Int },
+}
+
+target: DeployTarget => match target {
+  DeployTarget::Local => "localhost",
+  DeployTarget::Ssh { host, .. } => host,
+}
+```
+
+Construct values with `DeployTarget::Local` or
+`DeployTarget::Ssh { host: "builder", port: 2222 }`. A match must handle
+every variant or end in a wildcard arm such as `_ => "unknown"`. Pattern fields
+bind names in their arm. Use `..` to skip the remaining payload fields.
+Parenthesize a constructor with a payload when using it directly as the scrutinee.
+
+The Nix representation is an ordinary attrset such as
+`{ __tag = "Ssh"; host = "builder"; port = 2222; }`. Handwritten Nix can also
+construct those values. Casting a dynamic value to the enum checks the tag on
+demand and checks each payload field when it is read. Only `__tag` is reserved
+in the payload. Inside Yax, each enum is a distinct type, and `pub enum`
+makes it available to a type import.
+
 ### Interfaces and methods
 
 An interface describes required fields and methods. Use `extends` for one or
@@ -138,28 +168,28 @@ contracts. An ordinary record can satisfy an interface by its shape.
 
 ```text
 interface HasPort {
-  port: Int;
+  port: Int,
 }
 
 interface PortRange extends HasPort {
-  portAt(self, offset: Int): Int = self.port + offset;
+  portAt(self, offset: Int): Int = self.port + offset,
 }
 
 interface Named {
-  name: String;
+  name: String,
 }
 
 interface Service extends Named, PortRange {}
 
 let
-  ssh = Service { name = "ssh"; port = 22; };
+  ssh = Service { name: "ssh", port: 22 };
   next = s: Named & PortRange => s:portAt(1);
 in next(ssh)
 ```
 
 `Service { ... }` checks the supplied fields, preserves extra fields, and
-installs inherited defaults. A signature ending in `;` requires an
-implementation. Supply a method with `portAt(self, offset) = ...;` in the
+installs inherited defaults. A signature without a body requires an
+implementation. Supply a method with `portAt(self, offset) = ...` in the
 literal. Overrides inherit omitted argument and return types from the
 signature. Plain record literals can define methods too. A cast such as
 `import ./host.nix as Service` checks the existing value lazily. Default
@@ -204,14 +234,20 @@ reports recursion if evaluating a requested value depends on itself.
 import type { SshOptions } from input::policy::contracts::ssh;
 
 {
-  package.name = "fleet";
-  package.version = "0.2.0";
-  inputs.policy = { git = "https://example.org/policy.git"; version = "^1.4"; };
-  inputs.inventory = { kind = "flake"; url = "github:example/inventory"; };
-  export.flake = true;
-  outputs = { policy, inventory, ... } => {
-    nixosModules.default = policy.lib.ssh(inventory.lib.laptop as SshOptions);
-  };
+  package.name: "fleet",
+  package.version: "0.2.0",
+  inputs.policy: {
+    git: "https://example.org/policy.git",
+    version: "^1.4",
+  },
+  inputs.inventory: {
+    kind: "flake",
+    url: "github:example/inventory",
+  },
+  export.flake: true,
+  outputs: { policy, inventory, ... } => {
+    nixosModules.default: policy.lib.ssh(inventory.lib.laptop as SshOptions),
+  },
 }
 ```
 
@@ -219,11 +255,34 @@ import type { SshOptions } from input::policy::contracts::ssh;
 - Declare a module with `mod ssh;` or publish it with `pub mod ssh;`. The root's `contracts` module lives in `contracts.yax`, and its `ssh` child lives in `contracts/ssh.yax`. Publish a type with `pub interface` or `pub type`. Use `pub import type { SshOptions } from pkg::contracts::ssh;` to re-export it.
 - A type import supplies the structural contract. To share a default method implementation, export a value that constructs the interface. A type-only module emits no Nix file.
 - `pkg::contracts::ssh` names a module. `pkg/assets/icon.svg` names a file relative to the owning package. `import pkg/config/defaults.nix` loads a value. Both filesystem paths rebase when compiling with `-o`.
-- Yax infers output signatures, including function arguments and results. For an explicit contract, use a checked cast such as `lib.parse = (import ./parse.nix) as Parser;` with `type Parser = String -> Int;`. A trusted Nix input declaration can instead set `inputs.inventory.trusted = "./inventory-types.yax";`, where that file declares an `Outputs` interface. A version-1 interface JSON artifact is also accepted there. Trusted declarations are assertions by the author.
+- Yax infers output signatures, including function arguments and results. For an explicit contract, use a checked cast such as `lib.parse: (import ./parse.nix) as Parser` with `type Parser = String -> Int;`. A trusted Nix input declaration can instead set `inputs.inventory.trusted: "./inventory-types.yax"`, where that file declares an `Outputs` interface. A version-1 interface JSON artifact is also accepted there. Trusted declarations are assertions by the author.
+
+### Discovered type exports
+
+Add `package.discover: [./modules]` to index public type declarations under
+a package directory. A file discovered this way can declare a type alongside
+its runtime module.
+
+```yax
+pub interface pkg::contracts::ssh::SshOptions {
+  enabled: Bool,
+  port: Int,
+}
+```
+
+The file can use `SshOptions` by its short name. The owning package imports it
+from `pkg::contracts::ssh`, and dependents import it from
+`input::policy::contracts::ssh`. The `pkg::` prefix names an absolute export
+within the package. A file mounted by `pub mod contracts;` can declare
+`pub interface ssh::SshOptions { ... }` relative to that mount. A file reached
+only through discovery must use `pkg::` for every public declaration.
+If two declarations claim the same public name, Yax rejects the package and
+reports both source locations. Ordinary value imports or your Nix module system
+continue to load runtime modules.
 
 ### Resolution and locking
 
-Use `path = "./policy"` for a working copy. A Git dependency accepts an optional
+Use `path: "./policy"` for a working copy. A Git dependency accepts an optional
 `dir` for a package in a subdirectory, and one of `rev` (full commit hash),
 `branch`, or `version` (a SemVer requirement on release tags such as `v1.4.2`).
 With no selector Yax resolves the Git default branch. Input names are local
@@ -238,11 +297,11 @@ Commit `yax.lock` for reproducible Git and Nix inputs.
 
 Compatible version ranges for the same Git origin and subdirectory share a
 release. Independent incompatible requirements may use different releases.
-Set `shared = true;` on a requirement to demand a single compatible release.
+Set `shared: true` on a requirement to demand a single compatible release.
 The resolver reports the paths of conflicting requirements.
 
 A root can bind a transitive dependency to one of its own inputs with
-`inputs.policy.inputs.helpers.follows = "helpers";`. Yax checks the signatures
+`inputs.policy.inputs.helpers.follows: "helpers"`. Yax checks the signatures
 used by the policy against that replacement. Nix flake inputs also support
 nested `inputs` and `follows` declarations. A plain Nix consumer that
 substitutes another dependency after publication owns that substitution.
@@ -265,7 +324,7 @@ their assets, and `yax-interface.json`. The flake also exposes that interface as
 `yaxTypeSignatures`. Publish the directory as a flake tarball or Git tree for
 a consumer with only Nix installed.
 
-For distribution from the source Git URL, set `export.flake = true;` and
+For distribution from the source Git URL, set `export.flake: true` and
 run `yax compile` in the package root. Commit the generated release files, and
 use `yax compile --check` in CI to detect drift in either Nix or interface
 metadata.
