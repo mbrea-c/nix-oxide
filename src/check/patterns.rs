@@ -28,11 +28,17 @@ impl Checker<'_> {
         let mut optional = BTreeSet::new();
         let mut local = env.clone();
         let mut formals = Vec::new();
+        let inputs =
+            (self.input_body.as_ref() == Some(&body.span)).then(|| self.context.input_types());
         for (param, default) in &pattern.fields {
             let name = &param.key.name;
             let ty = match &param.annotation {
                 Some(a) => self.annotation(a)?,
-                None => Type::Dyn,
+                None => inputs
+                    .as_ref()
+                    .and_then(|i| i.get(name))
+                    .cloned()
+                    .unwrap_or(Type::Dyn),
             };
             (self.report_type)(&param.key.span, &ty);
             local.insert(name.clone(), ty.clone());
@@ -55,18 +61,41 @@ impl Checker<'_> {
             }
             name
         };
-        let whole = fresh("oxArgs");
+        let whole = fresh("yaxArgs");
         let mut bindings = String::new();
         if let Some(alias) = &pattern.alias {
             // The whole argument contains only what the caller supplied.
-            let ty = if pattern.open || !optional.is_empty() {
+            let ty = if let Some(inputs) = &inputs {
+                let mut supplied = inputs.clone();
+                for (name, ty) in &fields {
+                    if supplied.contains_key(name) {
+                        supplied.insert(name.clone(), ty.clone());
+                    }
+                }
+                Type::Record(supplied)
+            } else if pattern.open || !optional.is_empty() {
                 Type::Dyn
             } else {
                 Type::Record(fields.clone())
             };
             (self.report_type)(&alias.span, &ty);
             local.insert(alias.name.clone(), ty);
-            bindings.push_str(&format!("ox_{} = {whole}; ", alias.name));
+            // Reuse the parameter checks in the alias, but keep omitted defaults absent.
+            let mut checked_fields = String::new();
+            for (parameter, _) in &pattern.fields {
+                let name = &parameter.key.name;
+                if parameter.annotation.is_some()
+                    && !matches!(fields[name], Type::Dyn | Type::Receiver)
+                {
+                    checked_fields.push_str(&format!("{} = yax_{name}; ", quote(name)));
+                }
+            }
+            let supplied = if checked_fields.is_empty() {
+                whole.clone()
+            } else {
+                format!("{whole} // (builtins.intersectAttrs {whole} {{ {checked_fields}}})")
+            };
+            bindings.push_str(&format!("yax_{} = {supplied}; ", alias.name));
         }
         for (param, default) in &pattern.fields {
             let key = &param.key;
@@ -76,12 +105,16 @@ impl Checker<'_> {
                 expect(&fields[&key.name], &value, &default.span)?;
                 access = format!("({access} or {})", value.nix);
             }
-            let checked = guard(
-                &access,
-                &fields[&key.name],
-                &self.label(&key.span, &key.name),
-            );
-            bindings.push_str(&format!("ox_{} = {checked}; ", key.name));
+            let checked = if inputs.is_some() && param.annotation.is_none() {
+                access
+            } else {
+                guard(
+                    &access,
+                    &fields[&key.name],
+                    &self.label(&key.span, &key.name),
+                )
+            };
+            bindings.push_str(&format!("yax_{} = {checked}; ", key.name));
         }
         let result = self.expr(body, &local)?;
         let inner = if bindings.is_empty() {
@@ -89,15 +122,15 @@ impl Checker<'_> {
         } else {
             format!("let {bindings}in {}", result.nix)
         };
-        // Keep source-level Nix formals out of the scope of all compiled Ox code,
+        // Keep source-level Nix formals out of the scope of all compiled Yax code,
         // including references to outer variables, builtins and sibling defaults.
         let head = format!("{whole}@{{ {} }}", formals.join(", "));
         let captures = fields.keys().any(|name| {
             matches!(name.as_str(), "builtins" | "throw" | "null")
                 || name
-                    .strip_prefix("ox_")
+                    .strip_prefix("yax_")
                     .is_some_and(|outer| env.contains_key(outer))
-                || name.starts_with("oxDefault")
+                || name.starts_with("yaxDefault")
                 || (self.local_defaults
                     && !self.defaults.is_empty()
                     && matches!(name.as_str(), "__findFile" | "__nixPath"))
@@ -107,11 +140,11 @@ impl Checker<'_> {
         } else if self.outputs_body.as_ref() == Some(&body.span) {
             // Flake readers require the outputs value itself to be a literal
             // lambda. An imported body also keeps its builtins in lexical scope.
-            let path = nix_path(self.out_dir, &self.output.with_extension("ox-outputs.nix"));
+            let path = nix_path(self.out_dir, &self.output.with_extension("yax-outputs.nix"));
             self.outputs_helper = Some(format!("{whole}: {inner}"));
             format!("({head}: (import {path}) {whole})")
         } else {
-            let helper = fresh("oxBody");
+            let helper = fresh("yaxBody");
             format!("(let {helper} = {whole}: {inner}; in {head}: {helper} {whole})")
         };
         let domain = Type::Pattern {
@@ -135,12 +168,12 @@ impl Checker<'_> {
             Type::Path
         };
         let find = if resolver.is_some() {
-            "ox___findFile"
+            "yax___findFile"
         } else {
             "__findFile"
         };
         let path = if path.is_some() {
-            "ox___nixPath"
+            "yax___nixPath"
         } else {
             "__nixPath"
         };

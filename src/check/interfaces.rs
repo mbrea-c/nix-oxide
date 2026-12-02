@@ -109,7 +109,7 @@ pub(super) fn inherit_defaults(
     }
     let mut methods = Candidates::new();
     for parent in &interface.parents {
-        if !interfaces.contains_key(&parent.name) {
+        if !interfaces.contains_key(&parent.name) && !cache.contains_key(&parent.name) {
             return Err(Error::at(
                 parent.span.clone(),
                 format!("unknown parent interface {}", parent.name),
@@ -277,14 +277,14 @@ impl Checker<'_> {
         }
         for (p, ty) in method.params.iter().zip(&sig.params).rev() {
             let checked = guard("raw", ty, &self.label(&p.key.span, &p.key.name));
-            code = format!("(raw: let ox_{} = {checked}; in {code})", p.key.name);
+            code = format!("(raw: let yax_{} = {checked}; in {code})", p.key.name);
         }
         let checked = guard("rawSelf", receiver, &format!("{label}.self"));
         let ty = function(receiver.clone(), inferred.bound());
         (self.report_type)(&method.key.span, &ty);
         Ok(Value::new(
             ty,
-            format!("(rawSelf: let ox_self = {checked}; in {code})"),
+            format!("(rawSelf: let yax_self = {checked}; in {code})"),
         ))
     }
 
@@ -336,7 +336,7 @@ impl Checker<'_> {
         while let Some(origin) = pending.pop() {
             if emitted.insert(origin) {
                 let (body, dependencies) = &self.compiled_defaults[&origin];
-                bindings.push_str(&format!("oxDefault{origin} = {body}; "));
+                bindings.push_str(&format!("yaxDefault{origin} = {body}; "));
                 pending.extend(dependencies);
             }
         }
@@ -411,7 +411,7 @@ impl Checker<'_> {
                 }
             };
             used_defaults.insert(*origin);
-            entries.push(format!("{} = oxDefault{origin};", quote(&key)));
+            entries.push(format!("{} = yaxDefault{origin};", quote(&key)));
             // Extracted defaults accept the receiver of their declaring interface,
             // independently of extra fields on this particular constructed value.
             if let Type::Function(_, bound) = &table[&key] {

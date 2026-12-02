@@ -1,6 +1,9 @@
 mod check;
 mod format;
 mod lsp;
+mod manifest;
+mod modules;
+mod package;
 mod parser;
 mod prepare;
 mod project;
@@ -18,7 +21,7 @@ use std::{fs, io};
 
 /// Typed configuration that compiles to Nix
 #[derive(Parser)]
-#[command(name = "ox", version)]
+#[command(name = "yax", version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -28,17 +31,40 @@ struct Cli {
 enum Command {
     /// Check the local import graph and print the inferred type
     Check {
-        #[arg(default_value = "flake.ox", value_name = "FILE.ox")]
+        #[arg(default_value = ".", value_name = "FILE.yax")]
         file: PathBuf,
     },
     /// Compile the local import graph to Nix
     Compile {
-        #[arg(default_value = "flake.ox", value_name = "FILE.ox")]
+        #[arg(default_value = ".", value_name = "FILE.yax")]
         file: PathBuf,
         /// Set the output path for the entry point
         #[arg(short = 'o', value_name = "FILE.nix")]
         output: Option<PathBuf>,
         /// Verify that generated files are current
+        #[arg(long)]
+        check: bool,
+    },
+    /// Build an output from a source-only package
+    Build {
+        #[arg(default_value = "")]
+        output: String,
+        #[arg(long = "package", default_value = ".")]
+        directory: PathBuf,
+        #[arg(last = true)]
+        nix_args: Vec<String>,
+    },
+    /// Resolve dependencies and write yax.lock, preserving existing pins
+    Lock {
+        #[arg(default_value = ".")]
+        directory: PathBuf,
+    },
+    /// Publish a portable flake for a plain Nix consumer
+    Export {
+        #[arg(default_value = ".")]
+        directory: PathBuf,
+        #[arg(short = 'o', long = "out")]
+        output: PathBuf,
         #[arg(long)]
         check: bool,
     },
@@ -56,7 +82,7 @@ enum Command {
     },
     /// Format source files in place, or pass - to format stdin to stdout
     Fmt {
-        #[arg(default_value = "flake.ox", value_name = "FILE.ox")]
+        #[arg(default_value = ".", value_name = "FILE.yax")]
         files: Vec<PathBuf>,
         /// Check whether the files are formatted
         #[arg(long)]
@@ -104,10 +130,21 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
     result
 }
 
+fn entry(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join(if path.join("package.yax").exists() {
+            "package.yax"
+        } else {
+            "flake.yax"
+        })
+    } else {
+        path.to_owned()
+    }
+}
 fn input(path: &Path) -> CliResult<PathBuf> {
-    if path.extension().is_none_or(|s| s != "ox") {
+    if path.extension().is_none_or(|s| s != "yax") {
         return Err(format!(
-            "expected an .ox source file, got {}",
+            "expected an .yax source file, got {}",
             path.display()
         ));
     }
@@ -154,7 +191,12 @@ fn fmt_files(files: &[PathBuf], check: bool, width: usize) -> CliResult<()> {
 fn check_file(file: &Path) -> CliResult<()> {
     let path = input(file)?;
     let buffers = Buffers::new();
-    let ty = Project::new(&buffers)
+    if path.file_name().is_some_and(|n| n == "package.yax") {
+        println!("{}", package::check(path.parent().unwrap(), &buffers)?);
+        return Ok(());
+    }
+    let ty = Project::for_file(&buffers, &path)
+        .map_err(|d| d.render())?
         .load(&path, &path.with_extension("nix"))
         .map_err(|d| d.render())?;
     println!("{ty}");
@@ -163,12 +205,16 @@ fn check_file(file: &Path) -> CliResult<()> {
 
 fn compile(file: &Path, dest: Option<&Path>, verify: bool) -> CliResult<()> {
     let path = input(file)?;
+    if path.file_name().is_some_and(|n| n == "package.yax") && dest.is_none() {
+        let root = path.parent().unwrap();
+        return package::publish(root, root, verify, false);
+    }
     let output = dest.map_or_else(|| path.with_extension("nix"), absolute);
     if output.extension().is_none_or(|s| s != "nix") {
         return Err("output must have a .nix extension".into());
     }
     let buffers = Buffers::new();
-    let mut project = Project::new(&buffers);
+    let mut project = Project::for_file(&buffers, &path).map_err(|d| d.render())?;
     project.load(&path, &output).map_err(|d| d.render())?;
     write_artifacts(&project, verify)
 }
@@ -177,6 +223,9 @@ fn write_artifacts(project: &Project<'_>, verify: bool) -> CliResult<()> {
     let mut targets = BTreeSet::new();
     let mut changed = Vec::new();
     for f in project.files.values().chain(&project.helpers) {
+        if f.type_only {
+            continue;
+        }
         if !targets.insert(&f.output) {
             return Err(format!("conflicting output {}", f.output.display()));
         }
@@ -212,6 +261,47 @@ fn write_artifacts(project: &Project<'_>, verify: bool) -> CliResult<()> {
 
 fn run() -> CliResult<()> {
     match Cli::parse().command {
+        Some(Command::Build {
+            directory,
+            output,
+            nix_args,
+        }) => {
+            let reference = if directory.join("package.yax").is_file() {
+                package::reference(&directory)?
+            } else {
+                prepare::flake_ref(&directory).map_err(|e| e.to_string())?
+            };
+            let installable = if output.is_empty() {
+                reference
+            } else {
+                format!("{reference}#{}", output.trim_start_matches('#'))
+            };
+            let status = std::process::Command::new("nix")
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command flakes",
+                    "build",
+                    &installable,
+                ])
+                .args(nix_args)
+                .status()
+                .map_err(|e| e.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("nix build exited with {status}"))
+            }
+        }
+        Some(Command::Lock { directory }) => package::update(&directory, &[]),
+        Some(Command::Export {
+            directory,
+            output,
+            check,
+        }) => package::publish(&directory, &output, check, true),
+        Some(Command::FlakeRef { directory }) if directory.join("package.yax").exists() => {
+            println!("{}", package::reference(&directory)?);
+            Ok(())
+        }
         Some(Command::FlakeRef { directory }) => {
             println!(
                 "{}",
@@ -219,20 +309,33 @@ fn run() -> CliResult<()> {
             );
             Ok(())
         }
+        Some(Command::Update {
+            directory,
+            mut inputs,
+        }) if directory.join("package.yax").exists() => {
+            if inputs.is_empty() {
+                inputs.push("*".into());
+            }
+            package::update(&directory, &inputs)
+        }
         Some(Command::Update { directory, inputs }) => {
             prepare::update(&directory, &inputs).map_err(|e| e.to_string())
         }
-        Some(Command::Check { file }) => check_file(&file),
+        Some(Command::Check { file }) => check_file(&entry(&file)),
         Some(Command::Compile {
             file,
             output,
             check,
-        }) => compile(&file, output.as_deref(), check),
+        }) => compile(&entry(&file), output.as_deref(), check),
         Some(Command::Fmt {
             files,
             check,
             layout,
-        }) => fmt_files(&files, check, layout.max_width.get()),
+        }) => fmt_files(
+            &files.iter().map(|f| entry(f)).collect::<Vec<_>>(),
+            check,
+            layout.max_width.get(),
+        ),
         Some(Command::Lsp { layout }) => {
             lsp::run(layout.max_width.get()).map_err(|e| e.to_string())
         }

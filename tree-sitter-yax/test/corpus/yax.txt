@@ -253,7 +253,7 @@ Incremental recovery at an incomplete field
       (MISSING identifier))))
 
 ========================
-Indented script and nested Ox interpolation
+Indented script and nested Yax interpolation
 ========================
 
 { text = /* bash */ ''
@@ -282,3 +282,17 @@ Indented script and nested Ox interpolation
                       (interpolation
                         (identifier))))))
               (identifier))))))))
+
+==================
+Public modules, re-exports and function contracts
+==================
+pub mod contracts;
+pub import type { Port } from input::policy::contracts;
+pub type Parser = String->Port;
+
+---
+
+(source_file
+  (module_declaration (identifier))
+  (type_import (type_name (identifier)) (module_path (identifier) (identifier)))
+  (type_alias (identifier) (function_type (type_name (identifier)) (type_name (identifier)))))

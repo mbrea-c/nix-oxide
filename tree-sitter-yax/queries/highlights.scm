@@ -7,10 +7,10 @@
 [(path) (lookup_path)] @string.special.path
 
 ["type" "interface" "extends"] @keyword.type
-["let" "in" "as"] @keyword
+["pub" "mod" "from" "let" "in" "as"] @keyword
 ["if" "then" "else"] @keyword.conditional
 "import" @keyword.import
-["=" "=>" "+" "&" "?" "@"] @operator
+["=" "->" "=>" "+" "&" "?" "@"] @operator
 ["(" ")" "[" "]" "{" "}" "<" ">"] @punctuation.bracket
 ["." "," ";" ":"] @punctuation.delimiter
 "..." @punctuation.special

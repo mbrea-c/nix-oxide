@@ -1,0 +1,10 @@
+pub mod contracts;
+
+{
+  package.name = "ssh-policy";
+  package.version = "1.4.0";
+  outputs = inputs => {
+    lib.ssh = import pkg/ssh.yax;
+    lib.service = import pkg/service.yax;
+  };
+}

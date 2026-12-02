@@ -1,0 +1,11 @@
+import type { SshOptions } from pkg::contracts::ssh;
+
+(options: SshOptions, { lib, pkgs, ... }) => {
+  config = lib.mkIf(
+    options.enabled,
+    {
+      services.openssh.ports = [options.port];
+      environment.systemPackages = [pkgs.openssh];
+    }
+  );
+}

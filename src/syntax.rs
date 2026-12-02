@@ -20,7 +20,7 @@ impl Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Type {
     Receiver,
     Unit,
@@ -130,11 +130,22 @@ pub struct Record {
 
 #[derive(Debug)]
 pub struct File {
+    pub modules: BTreeMap<String, bool>,
+    pub public: std::collections::BTreeSet<String>,
+    pub imports: Vec<TypeImport>,
+    pub type_only: bool,
     pub interfaces: BTreeMap<String, Interface>,
     pub declaration_ends: Vec<usize>,
     pub aliases: BTreeMap<String, Annotation>,
     pub body: Expr,
 }
+#[derive(Debug)]
+pub struct TypeImport {
+    pub names: Vec<AttributeKey>,
+    pub path: Vec<String>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub struct Expr {
     pub span: Span,

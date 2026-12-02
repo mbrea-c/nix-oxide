@@ -96,7 +96,10 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                     return Some(Err(Error::at(start..pos, "empty search path component")));
                 }
                 Kind::Lookup
-            } else if remaining.starts_with("./") || remaining.starts_with("../") {
+            } else if remaining.starts_with("./")
+                || remaining.starts_with("../")
+                || remaining.starts_with("pkg/")
+            {
                 while pos < bytes.len()
                     && (bytes[pos].is_ascii_alphanumeric() || b"._/-+".contains(&bytes[pos]))
                 {
@@ -109,6 +112,7 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                 Kind::Path
             } else if c.is_ascii_alphabetic() || c == b'_' {
                 while pos < bytes.len()
+                    && !bytes[pos..].starts_with(b"->")
                     && (bytes[pos].is_ascii_alphanumeric() || b"_-'".contains(&bytes[pos]))
                 {
                     pos += 1
@@ -136,7 +140,10 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
             } else if remaining.starts_with("...") {
                 pos += 2;
                 Kind::Symbol
-            } else if remaining.starts_with("=>") || remaining.starts_with("::") {
+            } else if remaining.starts_with("=>")
+                || remaining.starts_with("->")
+                || remaining.starts_with("::")
+            {
                 pos += 1;
                 Kind::Symbol
             } else if b"{}()[]=.:,;<>+&?@".contains(&c) {
@@ -236,34 +243,116 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
     let mut aliases = BTreeMap::new();
     let mut interfaces = BTreeMap::new();
     let mut declaration_ends = Vec::new();
-    while p.cur().text == "type"
-        || (p.cur().text == "interface"
-            && p.tokens.get(p.i + 1).is_some_and(|t| t.kind == Kind::Word))
-    {
-        let keyword = p.bump();
-        (p.mark)(keyword.span.start, NameRole::Keyword);
-        let key = p.named_key(NameRole::Type)?;
-        let name = key.name.clone();
-        if BUILTIN_TYPES.contains(&name.as_str())
-            || aliases.contains_key(&name)
-            || interfaces.contains_key(&name)
-        {
-            return Err(Error::at(key.span, format!("duplicate type {name}")));
+    let mut modules = BTreeMap::new();
+    let mut imports = Vec::new();
+    let mut public = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    loop {
+        let published = p.cur().text == "pub"
+            && p.tokens
+                .get(p.i + 1)
+                .is_some_and(|t| matches!(t.text, "mod" | "type" | "interface" | "import"));
+        if published {
+            let token = p.bump();
+            (p.mark)(token.span.start, NameRole::Keyword);
         }
-        if keyword.text == "type" {
-            p.expect("=")?;
-            aliases.insert(name, p.annotation(TypeContext::Alias)?);
-            p.expect(";")?;
-        } else {
-            interfaces.insert(name, p.interface(key)?);
+        let next = p.tokens.get(p.i + 1);
+        match p.cur().text {
+            "mod" if next.is_some_and(|t| t.kind == Kind::Word) => {
+                let token = p.bump();
+                (p.mark)(token.span.start, NameRole::Keyword);
+                let key = p.named_key(NameRole::Type)?;
+                if modules.insert(key.name.clone(), published).is_some() {
+                    return Err(Error::at(
+                        key.span,
+                        format!("duplicate module {}", key.name),
+                    ));
+                }
+                p.expect(";")?;
+            }
+            "import" if next.is_some_and(|t| t.text == "type") => {
+                let start = p.bump().span.start;
+                p.expect("type")?;
+                let brace = p.cur().span.start;
+                p.expect("{")?;
+                (p.mark)(brace, NameRole::PatternDelimiter);
+                let mut selected = Vec::new();
+                loop {
+                    let key = p.named_key(NameRole::Type)?;
+                    if BUILTIN_TYPES.contains(&key.name.as_str()) || !names.insert(key.name.clone())
+                    {
+                        return Err(Error::at(key.span, format!("duplicate type {}", key.name)));
+                    }
+                    if published {
+                        public.insert(key.name.clone());
+                    }
+                    selected.push(key);
+                    if !p.take(",") || p.cur().text == "}" {
+                        break;
+                    }
+                }
+                p.expect("}")?;
+                let token = p.cur().span.start;
+                p.expect("from")?;
+                (p.mark)(token, NameRole::Keyword);
+                if !matches!(p.cur().text, "pkg" | "input") {
+                    return Err(p.error("type imports require a pkg:: or input:: module path"));
+                }
+                let mut path = vec![p.name(NameRole::Type)?];
+                while p.take("::") {
+                    path.push(p.name(NameRole::Type)?);
+                }
+                if path[0] == "input" && path.len() < 2 {
+                    return Err(p.error("expected input name"));
+                }
+                let end = p.cur().span.end;
+                p.expect(";")?;
+                imports.push(TypeImport {
+                    names: selected,
+                    path,
+                    span: start..end,
+                });
+            }
+            "type" | "interface" if next.is_some_and(|t| t.kind == Kind::Word) => {
+                let keyword = p.bump();
+                (p.mark)(keyword.span.start, NameRole::Keyword);
+                let key = p.named_key(NameRole::Type)?;
+                let name = key.name.clone();
+                if BUILTIN_TYPES.contains(&name.as_str()) || !names.insert(name.clone()) {
+                    return Err(Error::at(key.span, format!("duplicate type {name}")));
+                }
+                if published {
+                    public.insert(name.clone());
+                }
+                if keyword.text == "type" {
+                    p.expect("=")?;
+                    aliases.insert(name, p.annotation(TypeContext::Alias)?);
+                    p.expect(";")?;
+                } else {
+                    interfaces.insert(name, p.interface(key)?);
+                }
+            }
+            _ => break,
         }
         declaration_ends.push(p.tokens[p.i - 1].span.end);
     }
-    let body = p.expr()?;
+    let type_only = !declaration_ends.is_empty() && p.cur().kind == Kind::Eof;
+    let body = if type_only {
+        Expr {
+            span: p.cur().span.clone(),
+            form: Form::Unit,
+        }
+    } else {
+        p.expr()?
+    };
     if p.cur().kind != Kind::Eof {
         return Err(p.error("expected end of file"));
     }
     Ok(File {
+        modules,
+        imports,
+        public,
+        type_only,
         aliases,
         interfaces,
         declaration_ends,
@@ -421,6 +510,17 @@ impl<'a> Parser<'a, '_> {
         })
     }
     fn annotation(&mut self, context: TypeContext) -> Result<Annotation> {
+        let lhs = self.intersection(context)?;
+        if self.take("->") {
+            let rhs = self.annotation(context)?;
+            return Ok(Annotation {
+                span: lhs.span.start..rhs.span.end,
+                form: TypeForm::Function(Box::new(lhs), Box::new(rhs)),
+            });
+        }
+        Ok(lhs)
+    }
+    fn intersection(&mut self, context: TypeContext) -> Result<Annotation> {
         let first = self.type_atom(context)?;
         if !self.take("&") {
             return Ok(first);

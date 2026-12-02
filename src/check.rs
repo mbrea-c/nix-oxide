@@ -52,7 +52,7 @@ pub fn nix_path(dir: &Path, target: &Path) -> String {
     }
 }
 type Aliases = BTreeMap<String, Annotation>;
-pub(super) type Types = BTreeMap<String, Type>;
+pub(crate) type Types = BTreeMap<String, Type>;
 mod interfaces;
 mod patterns;
 use interfaces::{Defaults, interface_annotation, merge_shapes};
@@ -115,14 +115,21 @@ fn resolve(
     })
 }
 
-fn accepts(expected: &Type, actual: &Type) -> bool {
+pub(crate) fn accepts(expected: &Type, actual: &Type) -> bool {
     compatible(expected, actual, true)
 }
 
 fn compatible(expected: &Type, actual: &Type, check_receivers: bool) -> bool {
-    let fits = |e: &Type, a: &Type| compatible(e, a, check_receivers);
+    compare(expected, actual, check_receivers, false)
+}
+pub fn satisfies(expected: &Type, actual: &Type) -> bool {
+    compare(expected, actual, true, true)
+}
+fn compare(expected: &Type, actual: &Type, check_receivers: bool, strict: bool) -> bool {
+    let fits = |e: &Type, a: &Type| compare(e, a, check_receivers, strict);
     match (expected, actual) {
-        (Type::Dyn | Type::Receiver, _) | (_, Type::Dyn | Type::Receiver) => true,
+        (Type::Dyn | Type::Receiver, _) | (_, Type::Receiver) => true,
+        (_, Type::Dyn) => !strict,
         (
             Type::Pattern {
                 fields,
@@ -173,7 +180,7 @@ fn compatible(expected: &Type, actual: &Type, check_receivers: bool) -> bool {
                 // A foreign method must accept its own containing record as self.
                 // Its self-relative method slots were already compared above.
                 return expected_methods.keys().all(|k| match methods.get(k) {
-                    Some(Type::Function(receiver, _)) => compatible(receiver, actual, false),
+                    Some(Type::Function(receiver, _)) => compare(receiver, actual, false, strict),
                     _ => true,
                 });
             }
@@ -440,8 +447,81 @@ fn binding_order(bindings: &[(String, Expr)]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
+pub fn declared_types(file: &File, mut imported: Types) -> Result<Types> {
+    let mut definitions = file.aliases.clone();
+    for (name, interface) in &file.interfaces {
+        definitions.insert(name.clone(), interface_annotation(interface));
+    }
+    for (name, def) in &definitions {
+        let ty = resolve(def, &definitions, &mut imported, &mut BTreeSet::new())?;
+        imported.insert(name.clone(), ty);
+    }
+    Ok(imported)
+}
+
+// Only the outputs expression runs in the published package. Metadata has
+// already been evaluated by the resolver, with Nix's demand semantics.
+pub fn retain_outputs(expr: &mut Expr) {
+    match &mut expr.form {
+        Form::Let(bindings, body) => {
+            retain_outputs(body);
+            let keep = {
+                let mut names = BTreeSet::new();
+                free_variables(body, &mut names);
+                loop {
+                    let size = names.len();
+                    for (k, v) in bindings.iter() {
+                        if names.iter().any(|(n, _)| n == k) {
+                            free_variables(v, &mut names);
+                        }
+                    }
+                    if size == names.len() {
+                        break;
+                    }
+                }
+                names
+                    .into_iter()
+                    .map(|(n, _)| n.to_owned())
+                    .collect::<BTreeSet<_>>()
+            };
+            bindings.retain(|(k, _)| keep.contains(k));
+            if bindings.is_empty() {
+                *expr = *body.clone();
+            }
+        }
+        Form::Record(r) => r.fields.retain(|(keys, _)| keys[0].name == "outputs"),
+        Form::If(_, yes, no) => {
+            retain_outputs(yes);
+            retain_outputs(no);
+        }
+        _ => {}
+    }
+}
+
+fn output_lambda(e: &Expr) -> Option<Span> {
+    match &e.form {
+        Form::Let(_, body) => output_lambda(body),
+        Form::Record(record) => record.fields.iter().find_map(|(keys, value)| {
+            if keys.len() == 1
+                && keys[0].name == "outputs"
+                && let Form::Lambda(_, body) = &value.form
+            {
+                Some(body.span.clone())
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }
+}
+
 pub type Importer<'a> = dyn FnMut(&str, &Span) -> Result<Value> + 'a;
 pub type ReportType<'a> = dyn FnMut(&Span, &Type) + 'a;
+pub struct SourceFile<'a> {
+    pub syntax: &'a File,
+    pub text: &'a str,
+    pub path: &'a Path,
+}
 pub struct Checker<'a> {
     pub file: &'a File,
     pub source: &'a str,
@@ -459,18 +539,25 @@ pub struct Checker<'a> {
     outputs_body: Option<Span>,
     outputs_helper: Option<String>,
     output: &'a Path,
+    context: &'a crate::modules::Context,
+    input_body: Option<Span>,
 }
 
 impl<'a> Checker<'a> {
     pub fn run(
-        file: &'a File,
-        source: &'a str,
-        path: &'a Path,
+        source_file: SourceFile<'a>,
         output: &'a Path,
         report_type: &'a mut ReportType<'a>,
         import: &'a mut Importer<'a>,
+        context: &'a crate::modules::Context,
+        imported: Types,
     ) -> Result<(Value, Option<String>)> {
-        let is_flake = path.file_name().is_some_and(|name| name == "flake.ox");
+        let SourceFile {
+            syntax: file,
+            text: source,
+            path,
+        } = source_file;
+        let is_flake = path.file_name().is_some_and(|name| name == "flake.yax");
         let outputs_body = if is_flake && let Form::Record(record) = &file.body.form {
             record.fields.iter().find_map(|(keys, expr)| {
                 if keys.len() == 1
@@ -487,6 +574,11 @@ impl<'a> Checker<'a> {
         };
         let mut definitions = file.aliases.clone();
         let mut defaults = Defaults::new();
+        for (name, ty) in &imported {
+            if matches!(ty, Type::Record(_)) {
+                defaults.insert(name.clone(), Default::default());
+            }
+        }
         let mut supersedes = BTreeMap::new();
         for (name, interface) in &file.interfaces {
             interfaces::inherit_defaults(
@@ -509,7 +601,13 @@ impl<'a> Checker<'a> {
             import,
             report_type,
             definitions,
-            aliases: Types::new(),
+            aliases: imported,
+            context,
+            input_body: if path.file_name().is_some_and(|n| n == "package.yax") {
+                output_lambda(&file.body)
+            } else {
+                None
+            },
             defaults,
             compiled_defaults: BTreeMap::new(),
             referenced_defaults: BTreeSet::new(),
@@ -627,13 +725,21 @@ impl<'a> Checker<'a> {
             }
             Path(p) => (
                 Type::Path,
-                nix_path(self.out_dir, &self.path.parent().unwrap().join(p)),
+                nix_path(
+                    self.out_dir,
+                    &crate::modules::source_path(
+                        self.path,
+                        p,
+                        self.context.root.as_deref(),
+                        &e.span,
+                    )?,
+                ),
             ),
             Var(n) => (
                 env.get(n)
                     .ok_or_else(|| Error::at(e.span.clone(), format!("unknown variable {n}")))?
                     .clone(),
-                format!("ox_{n}"),
+                format!("yax_{n}"),
             ),
             Import(p) => {
                 let v = (self.import)(p, &e.span)?;
@@ -663,7 +769,7 @@ impl<'a> Checker<'a> {
                 for i in binding_order(bindings)? {
                     let (name, value) = &bindings[i];
                     let v = self.expr(value, &local)?;
-                    out.push_str(&format!("ox_{name} = {}; ", v.nix));
+                    out.push_str(&format!("yax_{name} = {}; ", v.nix));
                     local.insert(name.clone(), v.ty);
                 }
                 let v = self.expr(body, &local)?;
@@ -679,23 +785,47 @@ impl<'a> Checker<'a> {
             }
             Lambda(LambdaParam::Name(p), body) => {
                 let n = &p.key.name;
+                let contextual = self.input_body.as_ref() == Some(&body.span);
                 let arg = match &p.annotation {
                     Some(a) => self.annotation(a)?,
+                    None if contextual => Type::Record(self.context.input_types()),
                     None => Type::Dyn,
                 };
                 (self.report_type)(&p.key.span, &arg);
                 let mut local = env.clone();
                 local.insert(n.clone(), arg.clone());
                 let v = self.expr(body, &local)?;
-                let checked = guard("raw", &arg, &self.label(&e.span, n));
+                let checked = if contextual && p.annotation.is_none() {
+                    "raw".into()
+                } else {
+                    guard("raw", &arg, &self.label(&e.span, n))
+                };
                 (
                     Type::Function(Box::new(arg), Box::new(v.ty)),
-                    format!("(raw: let ox_{n} = {checked}; in {})", v.nix),
+                    format!("(raw: let yax_{n} = {checked}; in {})", v.nix),
                 )
             }
             Call(f, x) => {
                 let fun = self.expr(f, env)?;
                 let arg = self.expr(x, env)?;
+                if self.context.root.is_some()
+                    && let Type::Function(expected, _) = &fun.ty
+                    && let (Type::Record(required), Type::Record(actual), Form::Record(record)) =
+                        (&**expected, &arg.ty, &x.form)
+                {
+                    for (keys, value) in &record.fields {
+                        let key = &keys[0].name;
+                        if keys.len() == 1
+                            && let (Some(want), Some(got)) = (required.get(key), actual.get(key))
+                            && !accepts(want, got)
+                        {
+                            return Err(Error::at(
+                                value.span.clone(),
+                                format!("field {key}: expected {want}, found {got}"),
+                            ));
+                        }
+                    }
+                }
                 let ty = call_result(&fun.ty, &arg.ty, &f.span, &x.span)?;
                 (ty, format!("({} {})", fun.nix, arg.nix))
             }

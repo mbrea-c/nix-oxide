@@ -1,0 +1,574 @@
+mod contracts;
+mod export;
+mod git;
+use crate::{
+    check,
+    manifest::{self, Dependency, Manifest},
+    modules::{self, Api, Context},
+    parser,
+    project::{Buffers, Project, absolute},
+    syntax::Type,
+};
+use git::{Pin, Versions};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
+
+pub use export::{publish, reference, update};
+pub type Result<T, E = String> = std::result::Result<T, E>;
+fn cmd(cmd: &mut Command) -> Result<String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{}: {}",
+            cmd.get_program().to_string_lossy(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().into())
+}
+fn nix() -> Command {
+    let mut n = Command::new("nix");
+    n.args(["--extra-experimental-features", "nix-command flakes"]);
+    n
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Local {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dir: Option<String>,
+    nar_hash: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Lock {
+    version: u32,
+    #[serde(default)]
+    pins: BTreeMap<String, Pin>,
+    bindings: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    locals: BTreeMap<String, Local>,
+    #[serde(default)]
+    nix: Value,
+}
+impl Lock {
+    fn read(root: &Path) -> Result<Self> {
+        let path = root.join("yax.lock");
+        let data = match fs::read(&path) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let l: Self =
+            serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        if l.version != 1 {
+            return Err(format!("unsupported yax.lock version {}", l.version));
+        }
+        Ok(l)
+    }
+}
+#[derive(Clone)]
+struct Node {
+    root: PathBuf,
+    package: Option<Manifest>,
+    flake: Option<Dependency>,
+    edges: BTreeMap<String, String>,
+    originals: BTreeMap<String, String>,
+}
+pub struct Graph {
+    nodes: BTreeMap<String, Node>,
+    aliases: BTreeMap<String, String>,
+    order: Vec<String>,
+    pub lock: Lock,
+}
+fn edge(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.into()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+fn encoded_name(name: &str) -> String {
+    name.bytes().map(|b| format!("{b:02x}")).collect()
+}
+fn safe_dir(name: &str) -> bool {
+    Path::new(name)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+fn read_manifest(root: &Path, buf: &Buffers) -> Result<Manifest> {
+    let path = root.join("package.yax");
+    manifest::read(&path, buf).map_err(|e| format!("{}: {}", path.display(), e.message))
+}
+
+struct Resolver<'a> {
+    buffers: &'a Buffers,
+    old: &'a Lock,
+    update: &'a [String],
+    versions: &'a mut Versions,
+    specs: BTreeMap<String, (PathBuf, Dependency)>,
+    resolved: BTreeMap<String, String>,
+    active: BTreeSet<String>,
+    sources: BTreeSet<PathBuf>,
+    graph: Graph,
+}
+impl Resolver<'_> {
+    fn package(&mut self, key: &str, root: PathBuf, overrides: &Dependency) -> Result<String> {
+        if !self.sources.insert(root.clone()) {
+            return Err(format!(
+                "cyclic package dependency at {key} ({})",
+                root.display()
+            ));
+        }
+        let manifest = read_manifest(&root, self.buffers)?;
+        if let Some(selected) = self
+            .graph
+            .lock
+            .pins
+            .get(key)
+            .and_then(|p| p.version.as_ref())
+            && let Some(version) = &manifest.package.version
+            && selected != version
+        {
+            return Err(format!(
+                "{key}: tag selects {selected}, package declares {version}"
+            ));
+        }
+        if let Some(name) = &manifest.package.name
+            && name.trim().is_empty()
+        {
+            return Err(format!("{key}: empty package name"));
+        }
+        if let Some(v) = &manifest.package.version {
+            semver::Version::parse(v)
+                .map_err(|e| format!("{key}: invalid package version {v}: {e}"))?;
+        }
+        for extra in overrides.inputs.keys() {
+            if !manifest.inputs.contains_key(extra) {
+                return Err(format!("{key}: override of unknown input {extra}"));
+            }
+        }
+        let mut edges = BTreeMap::new();
+        let mut originals = BTreeMap::new();
+        for (name, dep) in &manifest.inputs {
+            if name.is_empty() || name == "self" || name.contains('/') {
+                return Err(format!("{key}: invalid input name {name}"));
+            }
+            let mut spec = dep.clone();
+            if let Some(over) = overrides.inputs.get(name) {
+                if over.follows.is_some()
+                    && dep.follows.is_none()
+                    && dep.kind.as_deref() != Some("flake")
+                {
+                    let original = format!("/required/{}/{}", encoded_name(key), name);
+                    self.specs
+                        .insert(original.clone(), (root.clone(), dep.clone()));
+                    originals.insert(name.clone(), original);
+                }
+                if over.follows.is_some()
+                    || over.git.is_some()
+                    || over.path.is_some()
+                    || over.url.is_some()
+                {
+                    spec = over.clone();
+                } else {
+                    spec.inputs.extend(over.inputs.clone());
+                    spec.shared |= over.shared;
+                }
+            }
+            self.specs.insert(edge(key, name), (root.clone(), spec));
+        }
+        for original in originals.values_mut() {
+            *original = self.resolve(original)?;
+        }
+        for name in manifest.inputs.keys() {
+            edges.insert(name.clone(), self.resolve(&edge(key, name))?);
+        }
+        self.sources.remove(&root);
+        // One instance may serve multiple paths if both source and bindings agree.
+        if !key.is_empty()
+            && let Some((id, _)) = self.graph.nodes.iter().find(|(_, n)| {
+                n.package.is_some()
+                    && n.root == root
+                    && n.edges == edges
+                    && n.originals == originals
+            })
+        {
+            return Ok(id.clone());
+        }
+        self.graph.lock.bindings.insert(key.into(), edges.clone());
+        self.graph.nodes.insert(
+            key.into(),
+            Node {
+                root,
+                package: Some(manifest),
+                flake: None,
+                edges,
+                originals,
+            },
+        );
+        self.graph.order.push(key.into());
+        Ok(key.into())
+    }
+    fn resolve(&mut self, key: &str) -> Result<String> {
+        if let Some(id) = self.resolved.get(key) {
+            return Ok(id.clone());
+        }
+        if !self.specs.contains_key(key)
+            && let Some((p, _)) = key.rsplit_once('/')
+        {
+            self.resolve(p)?;
+            if let Some(id) = self.resolved.get(key) {
+                return Ok(id.clone());
+            }
+        }
+        if !self.active.insert(key.into()) {
+            return Err(format!("cyclic input or follows at {key}"));
+        }
+        let (parent, spec) = self
+            .specs
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("unknown followed input {key}"))?;
+        let locators = [
+            spec.follows.is_some(),
+            spec.path.is_some(),
+            spec.git.is_some(),
+            spec.url.is_some(),
+        ];
+        if locators.into_iter().filter(|present| *present).count() != 1 {
+            return Err(format!(
+                "{key}: specify exactly one of path, git, url or follows"
+            ));
+        }
+        if spec.git.is_none()
+            && (spec.rev.is_some() || spec.version.is_some() || spec.branch.is_some())
+        {
+            return Err(format!(
+                "{key}: rev, branch and version require a Git source"
+            ));
+        }
+        let id = if let Some(target) = &spec.follows {
+            self.resolve(target)?
+        } else if spec.kind.as_deref() == Some("flake") {
+            if spec.url.is_none() && spec.path.is_none() {
+                return Err(format!("{key}: flake input requires url or path"));
+            }
+            self.graph.nodes.insert(
+                key.into(),
+                Node {
+                    root: parent,
+                    package: None,
+                    flake: Some(spec),
+                    edges: BTreeMap::new(),
+                    originals: Default::default(),
+                },
+            );
+            key.into()
+        } else {
+            if spec.kind.as_deref().is_some_and(|k| k != "yax") {
+                return Err(format!("{key}: unknown input kind"));
+            }
+            let mut source = if let Some(path) = &spec.path {
+                let selected = absolute(&parent.join(path));
+                let portable = crate::check::relative(&parent, &selected);
+                self.graph.lock.locals.insert(
+                    key.into(),
+                    Local {
+                        path: portable,
+                        dir: spec.dir.clone(),
+                        nar_hash: String::new(),
+                    },
+                );
+                selected
+            } else {
+                let refresh = self
+                    .update
+                    .iter()
+                    .any(|name| name == "*" || key == name || key.starts_with(&format!("{name}/")));
+                let pin = if refresh {
+                    None
+                } else {
+                    self.old.pins.get(key)
+                };
+                let (path, pin) = self.versions.select(&parent, &spec, key, pin)?;
+                self.graph.lock.pins.insert(key.into(), pin);
+                path
+            };
+            if let Some(dir) = &spec.dir {
+                if !safe_dir(dir) {
+                    return Err(format!("{key}: invalid package subdirectory {dir}"));
+                }
+                let selected = absolute(&source.join(dir));
+                if !selected.starts_with(&source) {
+                    return Err(format!("{key}: subdirectory escapes its source"));
+                }
+                source = selected;
+            }
+            self.package(key, source, &spec)?
+        };
+        self.active.remove(key);
+        self.resolved.insert(key.into(), id.clone());
+        Ok(id)
+    }
+}
+impl Graph {
+    pub fn load(root: &Path, buffers: &Buffers, refresh: Option<&[String]>) -> Result<Self> {
+        let update = refresh.unwrap_or_default();
+        let root = absolute(root);
+        let old = Lock::read(&root)?;
+        let mut versions = Versions::default();
+        let mut states = BTreeSet::new();
+        loop {
+            versions.requests.clear();
+            let graph = Graph {
+                aliases: Default::default(),
+                nodes: BTreeMap::new(),
+                order: vec![],
+                lock: Lock {
+                    version: 1,
+                    nix: old.nix.clone(),
+                    ..Default::default()
+                },
+            };
+            let mut r = Resolver {
+                buffers,
+                old: &old,
+                update,
+                versions: &mut versions,
+                specs: BTreeMap::new(),
+                resolved: BTreeMap::new(),
+                active: BTreeSet::new(),
+                sources: BTreeSet::new(),
+                graph,
+            };
+            r.package("", root.clone(), &Dependency::default())?;
+            for name in update {
+                if name != "*" && !r.specs.contains_key(name) {
+                    return Err(format!("unknown input {name}"));
+                }
+            }
+            let mut graph = r.graph;
+            graph.aliases = r.resolved;
+            if !versions.unify(&graph.lock.pins)? {
+                if old.version == 1 && refresh.is_none() {
+                    let local_paths = |lock: &Lock| {
+                        lock.locals
+                            .iter()
+                            .map(|(id, v)| (id.clone(), (v.path.clone(), v.dir.clone())))
+                            .collect::<BTreeMap<_, _>>()
+                    };
+                    if graph.lock.pins != old.pins
+                        || graph.lock.bindings != old.bindings
+                        || local_paths(&graph.lock) != local_paths(&old)
+                    {
+                        return Err(
+                            "package inputs changed. Run yax lock to record the new graph".into(),
+                        );
+                    }
+                }
+                return Ok(graph);
+            }
+            if !states.insert(versions.choices.clone()) {
+                return Err("dependency version constraints did not converge".into());
+            }
+        }
+    }
+    fn contexts(
+        &self,
+        buffers: &Buffers,
+        include_root: bool,
+    ) -> Result<(BTreeMap<String, Context>, BTreeMap<String, Api>)> {
+        let mut contexts = BTreeMap::new();
+        let mut apis: BTreeMap<String, Api> = BTreeMap::new();
+        for id in &self.order {
+            let node = &self.nodes[id];
+            let mut context = Context {
+                root: Some(node.root.clone()),
+                ..Default::default()
+            };
+            for (name, original) in &node.originals {
+                context
+                    .originals
+                    .insert(name.clone(), apis[original].clone());
+            }
+            for (name, child) in &node.edges {
+                let dependency = &self.nodes[child];
+                let api = if let Some(public) = apis.get(child) {
+                    public.clone()
+                } else {
+                    let mut api = Api {
+                        version: 1,
+                        modules: BTreeMap::new(),
+                        outputs: Type::Dyn,
+                        requires: Default::default(),
+                    };
+                    if let Some(decl) = dependency.flake.as_ref().and_then(|s| s.trusted.as_ref()) {
+                        let path = modules::source_path(
+                            &node.root.join("package.yax"),
+                            decl,
+                            Some(&node.root),
+                            &(0..0),
+                        )
+                        .map_err(|e| e.message)?;
+                        if path.extension().is_some_and(|s| s == "yax") {
+                            let f = parser::parse(
+                                &modules::source(buffers, &path).map_err(|e| e.message)?,
+                            )
+                            .map_err(|e| e.message)?;
+                            let types = check::declared_types(&f, Default::default())
+                                .map_err(|e| e.message)?;
+                            api.outputs = types
+                                .get("Outputs")
+                                .cloned()
+                                .ok_or("trusted declaration requires an Outputs type")?;
+                            api.modules.insert(
+                                String::new(),
+                                types
+                                    .into_iter()
+                                    .filter(|(n, _)| f.public.contains(n))
+                                    .collect(),
+                            );
+                        } else {
+                            let defs =
+                                fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                            api = serde_json::from_slice(&defs)
+                                .map_err(|e| format!("invalid trusted interface: {e}"))?;
+                            if api.version != 1 {
+                                return Err("unsupported trusted interface version".into());
+                            }
+                        }
+                    }
+                    api
+                };
+                context.inputs.insert(name.clone(), api);
+            }
+            if !id.is_empty() || include_root {
+                apis.insert(
+                    id.clone(),
+                    check_package(&context, buffers).map_err(|e| {
+                        if id.is_empty() {
+                            e
+                        } else {
+                            format!("input {id}: {e}")
+                        }
+                    })?,
+                );
+            }
+            contexts.insert(id.clone(), context);
+        }
+        Ok((contexts, apis))
+    }
+    pub fn context(&self, buffers: &Buffers, owner: &Path) -> Result<Context> {
+        let contexts = self.contexts(buffers, false)?.0;
+        let mut selected = contexts
+            .values()
+            .filter(|ctx| ctx.root.as_deref() == Some(owner));
+        let first = selected
+            .next()
+            .ok_or_else(|| format!("{} is outside the dependency graph", owner.display()))?;
+        if selected.any(|ctx| ctx.inputs != first.inputs) {
+            return Err(format!(
+                "multiple input bindings for {} in this workspace",
+                owner.display()
+            ));
+        }
+        Ok(first.clone())
+    }
+}
+fn check_package(ctx: &Context, buffers: &Buffers) -> Result<Api> {
+    let mut project = Project::new(buffers);
+    project.context = ctx.clone();
+    let mut modules = BTreeMap::new();
+    for (name, path, public) in ctx.module_files(buffers).map_err(|e| e.message)? {
+        project
+            .load(&path, &path.with_extension("nix"))
+            .map_err(|d| d.render())?;
+        if public {
+            let src = modules::source(buffers, &path).map_err(|e| e.message)?;
+            let f = parser::parse(&src).map_err(|e| e.message)?;
+            let imports = ctx
+                .imported(&f, &path, buffers, &mut BTreeSet::new())
+                .map_err(|e| e.message)?;
+            let mut types = check::declared_types(&f, imports).map_err(|e| e.message)?;
+            types.retain(|name, _| f.public.contains(name));
+            modules.insert(name, types);
+        }
+    }
+    let ty = &project.files[&ctx.root.as_ref().unwrap().join("package.yax")].ty;
+    if let Type::Record(r) = ty
+        && let Some(Type::Function(domain, result)) = r.get("outputs")
+    {
+        let supplied = Type::Record(ctx.input_types());
+        if !check::accepts(domain, &supplied) {
+            return Err(format!(
+                "outputs expects {domain}, but the package supplies {supplied}"
+            ));
+        }
+        match &**result {
+            Type::Record(fields) if fields.contains_key("yaxTypeSignatures") => {
+                return Err("yaxTypeSignatures is reserved for the generated interface".into());
+            }
+            Type::Record(_) | Type::Dyn => {}
+            ty => {
+                return Err(format!(
+                    "package outputs must return an attribute set, found {ty}"
+                ));
+            }
+        }
+        let mut requires = BTreeMap::new();
+        let path = ctx.root.as_ref().unwrap().join("package.yax");
+        let entry = parser::parse(&modules::source(buffers, &path).map_err(|e| e.message)?)
+            .map_err(|e| e.message)?;
+        for (name, api) in &ctx.inputs {
+            let original = ctx.originals.get(name).unwrap_or(api);
+            requires.extend(contracts::required(&entry, name, original, api)?);
+        }
+        for path in project.files.keys() {
+            let file = parser::parse(&modules::source(buffers, path).map_err(|e| e.message)?)
+                .map_err(|e| e.message)?;
+            for item in file.imports.iter().filter(|i| i.path[0] == "input") {
+                let name = &item.path[1];
+                let api = &ctx.inputs[name];
+                let original = ctx.originals.get(name).unwrap_or(api);
+                let module = item.path[2..].join("::");
+                for key in &item.names {
+                    let qualified = format!("{}::{}", item.path.join("::"), key.name);
+                    let want = original
+                        .modules
+                        .get(&module)
+                        .and_then(|ts| ts.get(&key.name))
+                        .ok_or_else(|| format!("original input lacks {qualified}"))?;
+                    let got = &api.modules[&module][&key.name];
+                    if !check::satisfies(want, got) || !check::satisfies(got, want) {
+                        return Err(format!(
+                            "incompatible replacement for type {qualified}: requires {want}, found {got}"
+                        ));
+                    }
+                    requires.insert(qualified, want.clone());
+                }
+            }
+        }
+        Ok(Api {
+            version: 1,
+            modules,
+            outputs: *result.clone(),
+            requires,
+        })
+    } else {
+        Err("package.yax requires an outputs function".into())
+    }
+}
+
+pub fn check(root: &Path, buffers: &Buffers) -> Result<Type> {
+    let g = Graph::load(root, buffers, None)?;
+    Ok(g.contexts(buffers, true)?.1.remove("").unwrap().outputs)
+}

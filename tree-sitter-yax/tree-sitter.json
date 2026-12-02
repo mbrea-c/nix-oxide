@@ -1,0 +1,20 @@
+{
+  "grammars": [
+    {
+      "name": "yax",
+      "camelcase": "Yax",
+      "scope": "source.yax",
+      "file-types": [
+        "yax"
+      ],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "description": "Yax configuration language",
+    "links": {
+      "repository": "https://github.com/mbrea-c/yax"
+    }
+  }
+}

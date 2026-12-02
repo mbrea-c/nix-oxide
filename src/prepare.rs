@@ -34,9 +34,9 @@ fn nix() -> Command {
     cmd
 }
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub PathBuf);
 impl Scratch {
-    fn new(cache: &Path) -> io::Result<Self> {
+    pub(crate) fn new(cache: &Path) -> io::Result<Self> {
         for n in 0u64.. {
             let path = cache.join(format!(".prepare-{}-{n}", std::process::id()));
             match fs::DirBuilder::new().mode(0o700).create(&path) {
@@ -86,11 +86,40 @@ fn source_files(root: &Path, scratch: &Path) -> io::Result<BTreeSet<PathBuf>> {
         .collect())
 }
 
-fn snapshot(root: &Path, tree: &Path, scratch: &Path) -> io::Result<Vec<PathBuf>> {
+// An export can live anywhere below the checkout. Exclude only files owned
+// by that export so repeated publication does not vendor its previous release.
+fn generated_release_file(root: &Path, relative: &Path) -> bool {
+    let owned = |dir: &Path| {
+        root.join(dir)
+            .join("yax-packages/.generated-by-yax")
+            .is_file()
+    };
+    if relative
+        .ancestors()
+        .any(|p| p.file_name() == Some(OsStr::new("yax-packages")) && p.parent().is_some_and(owned))
+    {
+        return true;
+    }
+    matches!(
+        relative.file_name().and_then(OsStr::to_str),
+        Some("flake.nix" | "flake.lock" | "yax-interface.json")
+    ) && relative.parent().is_some_and(owned)
+}
+
+pub(crate) fn snapshot(
+    root: &Path,
+    tree: &Path,
+    scratch: &Path,
+    package: bool,
+) -> io::Result<Vec<PathBuf>> {
     fs::create_dir(tree)?;
     let mut sources = Vec::new();
     let mut links = Vec::new();
     for relative in source_files(root, scratch)? {
+        if package && generated_release_file(root, &relative) {
+            continue;
+        }
+
         if !relative
             .components()
             .all(|c| matches!(c, Component::Normal(n) if n != ".git"))
@@ -122,6 +151,8 @@ fn snapshot(root: &Path, tree: &Path, scratch: &Path) -> io::Result<Vec<PathBuf>
             }
             symlink(target, &to)?;
             links.push(to.clone());
+        } else if meta.is_dir() && from.join(".git").exists() {
+            sources.extend(snapshot(&from, &to, scratch, package)?);
         } else if meta.is_file() {
             fs::copy(&from, &to)
                 .map_err(|e| io::Error::other(format!("copy {}: {e}", relative.display())))?;
@@ -131,7 +162,7 @@ fn snapshot(root: &Path, tree: &Path, scratch: &Path) -> io::Result<Vec<PathBuf>
                 relative.display()
             )));
         }
-        if relative.extension() == Some(OsStr::new("ox")) {
+        if relative.extension() == Some(OsStr::new("yax")) {
             sources.push(to);
         }
     }
@@ -157,9 +188,9 @@ struct Preparation {
 impl Preparation {
     fn new(root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
-        if !root.join("flake.ox").is_file() {
+        if !root.join("flake.yax").is_file() {
             return Err(io::Error::other(format!(
-                "missing {}/flake.ox",
+                "missing {}/flake.yax",
                 root.display()
             )));
         }
@@ -168,13 +199,13 @@ impl Preparation {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
             .ok_or_else(|| {
-                io::Error::other("set XDG_CACHE_HOME or HOME to locate the Ox flake cache")
+                io::Error::other("set XDG_CACHE_HOME or HOME to locate the Yax flake cache")
             })?
-            .join("ox")
+            .join("yax")
             .join("flakes");
         if absolute(&cache).starts_with(&root) {
             return Err(io::Error::other(
-                "the Ox flake cache must be outside the source directory",
+                "the Yax flake cache must be outside the source directory",
             ));
         }
         fs::create_dir_all(&cache)?;
@@ -187,10 +218,10 @@ impl Preparation {
     fn reference(&self) -> io::Result<String> {
         let scratch = Scratch::new(&self.cache)?;
         let tree = scratch.0.join("source");
-        let sources = snapshot(&self.root, &tree, &scratch.0)?;
-        if !tree.join("flake.ox").is_file() {
+        let sources = snapshot(&self.root, &tree, &scratch.0, false)?;
+        if !tree.join("flake.yax").is_file() {
             return Err(io::Error::other(
-                "flake.ox is excluded from the source snapshot",
+                "flake.yax is excluded from the source snapshot",
             ));
         }
         let source = line(nix().args(["hash", "path", "--base16"]).arg(&tree))?;

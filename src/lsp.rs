@@ -64,17 +64,19 @@ fn byte_offset(source: &str, p: &Value) -> Option<usize> {
 
 #[derive(Default)]
 struct Documents {
+    root: Option<PathBuf>,
     text: Buffers,
     versions: BTreeMap<PathBuf, (String, i64)>,
 }
 impl Documents {
     fn publish(&self, out: &mut impl Write) -> io::Result<()> {
-        let mut project = Project::new(&self.text);
         for (path, (uri, version)) in &self.versions {
             let mut items = Vec::new();
-            if let Err(d) = project.load(path, &path.with_extension("nix")) {
+            if let Err(d) = Project::in_workspace(&self.text, path, self.root.as_deref())
+                .and_then(|mut project| project.load(path, &path.with_extension("nix")))
+            {
                 items.push(json!({"range":range(&d.source,&d.error.span),"severity":1,
-                    "source":"nix-oxide","message":d.error.message}));
+                    "source":"yax","message":d.error.message}));
             }
             send(
                 out,
@@ -87,7 +89,7 @@ impl Documents {
     fn hover(&self, path: &Path, p: &Value) -> Option<Value> {
         let source = self.text.get(path)?;
         let offset = byte_offset(source, p)?;
-        let (span, ty) = Project::type_at(&self.text, path, offset)?;
+        let (span, ty) = Project::type_at(&self.text, path, offset, self.root.as_deref())?;
         Some(
             json!({"contents":{"kind":"plaintext","value":ty.to_string()},"range":range(source,&span)}),
         )
@@ -123,6 +125,12 @@ pub fn run(width: usize) -> io::Result<()> {
             }
             "initialize" if !initialized => {
                 initialized = true;
+                docs.root = p["rootUri"]
+                    .as_str()
+                    .or_else(|| p.pointer("/workspaceFolders/0/uri").and_then(Value::as_str))
+                    .and_then(|uri| Url::parse(uri).ok())
+                    .and_then(|url| url.to_file_path().ok())
+                    .map(|p| absolute(&p));
                 augments_syntax = p
                     .pointer("/capabilities/textDocument/semanticTokens/augmentsSyntaxTokens")
                     .and_then(Value::as_bool)
@@ -131,7 +139,7 @@ pub fn run(width: usize) -> io::Result<()> {
                     json!({"capabilities":{"textDocumentSync":{"openClose":true,"change":1},
                     "hoverProvider":true,"documentFormattingProvider":true,"positionEncoding":"utf-16",
                     "semanticTokensProvider":{"legend":{"tokenTypes":crate::semantic::LEGEND,"tokenModifiers":[]},"full":true}},
-                    "serverInfo":{"name":"nix-oxide","version":env!("CARGO_PKG_VERSION")}}),
+                    "serverInfo":{"name":"yax","version":env!("CARGO_PKG_VERSION")}}),
                 )
             }
             _ if !initialized => Err((-32002, "server not initialized")),

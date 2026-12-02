@@ -1,17 +1,17 @@
 -- Run against the same parser and runtime queries that Nixvim installs.
 vim.opt.runtimepath:prepend(arg[1])
-vim.treesitter.language.register("ox", "nix-oxide")
+vim.treesitter.language.register("yax", "yax")
 local buf = vim.api.nvim_create_buf(false, true)
-vim.bo[buf].filetype = "nix-oxide"
+vim.bo[buf].filetype = "yax"
 local parser = assert(vim.treesitter.get_parser(buf))
-assert(parser:lang() == "ox")
+assert(parser:lang() == "yax")
 
 local function parse(lines)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   return parser:parse()[1]:root()
 end
 
-for _, path in ipairs(vim.fn.glob(arg[2] .. "/**/*.ox", false, true)) do
+for _, path in ipairs(vim.fn.glob(arg[2] .. "/**/*.yax", false, true)) do
   assert(not parse(vim.fn.readfile(path)):has_error(), path)
 end
 
@@ -39,13 +39,13 @@ capture(2, "host", "variable.parameter")
 capture(3, "portAt", "function.method.call")
 capture(4, "::", "operator")
 capture(5, "<kiln/host>", "string.special.path")
-local folds = assert(vim.treesitter.query.get("ox", "folds"))
+local folds = assert(vim.treesitter.query.get("yax", "folds"))
 assert(folds:iter_captures(parser:parse()[1]:root(), buf)())
 assert(parse({ "{ port = ; }" }):has_error())
 assert(not parse({ "{ port = 22; }" }):has_error())
 -- Inspect the language at the code itself, including either side of a hole.
 local function language_at(source, needle, expected)
-  local p = vim.treesitter.get_string_parser(source, "ox")
+  local p = vim.treesitter.get_string_parser(source, "yax")
   local root = p:parse(true)[1]:root()
   assert(not root:has_error(), root:sexpr())
   local offset = assert(source:find(needle, 1, true)) - 1
@@ -62,12 +62,12 @@ local mixed = [=[name => { extraConfigLua = ''
 ''; }]=]
 language_at(mixed, "local", "lua")
 language_at(mixed, "print", "lua")
-language_at(mixed, "name}", "ox")
+language_at(mixed, "name}", "yax")
 language_at('{ "extraConfigLuaPre" = "return 42"; }', "return", "lua")
 language_at('{ luaConfig.pre = mkIf(true, "return 42"); }', "return", "lua")
 language_at('{ luaConfig = { post = "return 42"; }; }', "return", "lua")
 language_at('/* lua */ "return 42"', "return", "lua")
 language_at('# lua\n"return 42"', "return", "lua")
-language_at('{ unrelated = "return 42"; }', "return", "ox")
-language_at('mkMerge([mkIf(true, "return 42")])', "return", "ox")
+language_at('{ unrelated = "return 42"; }', "return", "yax")
+language_at('mkMerge([mkIf(true, "return 42")])', "return", "yax")
 language_at('{ extraConfigLua = mkMerge([mkIf(true, "return 42")]); }', "return", "lua")

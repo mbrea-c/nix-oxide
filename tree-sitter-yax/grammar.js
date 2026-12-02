@@ -3,8 +3,9 @@ const keywords = ['type', 'let', 'in', 'if', 'then', 'else', 'true', 'false', 'a
 const commaList = rule => seq(rule, repeat(seq(',', rule)), optional(','));
 
 module.exports = grammar({
-  name: 'ox',
+  name: 'yax',
   word: $ => $.identifier,
+  externals: $ => [$._compact_arrow_domain],
   reserved: { global: _ => keywords },
   extras: $ => [/[ \t\r\n\f\v]/, $.comment],
 
@@ -16,11 +17,15 @@ module.exports = grammar({
   ],
 
   rules: {
-    source_file: $ => seq(repeat(choice($.type_alias, $.interface_declaration)), $._expression),
+    source_file: $ => seq(repeat(choice($.type_alias, $.interface_declaration, $.module_declaration, $.type_import)), optional($._expression)),
 
-    type_alias: $ => seq('type', field('name', $.identifier), '=', $._alias_type, ';'),
+    module_declaration: $ => seq(optional('pub'), 'mod', field('name', $.identifier), ';'),
+    type_import: $ => seq(optional('pub'), 'import', 'type', '{', commaList($.type_name), '}', 'from', $.module_path, ';'),
+    module_path: $ => seq(choice('pkg', 'input'), repeat(seq('::', $.identifier))),
+
+    type_alias: $ => seq(optional('pub'), 'type', field('name', $.identifier), '=', $._alias_type, ';'),
     interface_declaration: $ => seq(
-      'interface', field('name', $.identifier),
+      optional('pub'), 'interface', field('name', $.identifier),
       optional(seq('extends', $.type_name, repeat(seq(',', $.type_name)))),
       '{', repeat(choice($.interface_field, $.interface_method)), '}',
     ),
@@ -31,11 +36,13 @@ module.exports = grammar({
       optional(seq(':', $._type)), '=', field('body', $._expression), ';'),
     method_parameters: $ => seq('(', 'self', repeat(seq(',', $.parameter)), optional(','), ')'),
 
-    type_name: $ => $.identifier,
-    _alias_type: $ => choice($.type_name, alias($._alias_list, $.list_type), alias($._alias_intersection, $.intersection_type)),
+    type_name: $ => choice($.identifier, alias($._compact_arrow_domain, $.identifier)),
+    _alias_function: $ => prec.right(-1,seq($._alias_type,'->',$._alias_type)),
+    _alias_type: $ => choice(alias($._alias_function,$.function_type), $.type_name, alias($._alias_list, $.list_type), alias($._alias_intersection, $.intersection_type)),
     _alias_list: $ => seq('List', '<', $._alias_type, '>'),
     _alias_intersection: $ => prec.left(seq($._alias_type, '&', $._alias_type)),
-    _type: $ => choice($.type_name, $.list_type, $.record_type, $.intersection_type),
+    function_type: $ => prec.right(-1,seq($._type,'->',$._type)),
+    _type: $ => choice($.function_type, $.type_name, $.list_type, $.record_type, $.intersection_type),
     list_type: $ => seq('List', '<', $._type, '>'),
     record_type: $ => seq('{', optional(commaList($.type_field)), '}'),
     type_field: $ => seq(field('name', $._key), ':', $._type),
@@ -99,7 +106,7 @@ module.exports = grammar({
     interpolation: $ => seq(token.immediate('${'), $._expression, '}'),
     escape_sequence: _ => token.immediate(/\\(["\\\/$bfnrt]|u[0-9A-Fa-f]{4})/),
     _indented_escape: _ => token.immediate(/''('|\$|\\[\s\S])/),
-    path: _ => /(\.\/|\.\.\/)[a-zA-Z0-9._+-]+(\/[a-zA-Z0-9._+-]+)*/,
+    path: _ => /(pkg\/|\.\/|\.\.\/)[a-zA-Z0-9._+-]+(\/[a-zA-Z0-9._+-]+)*/,
     lookup_path: _ => /<[a-zA-Z0-9._+-]+(\/[a-zA-Z0-9._+-]+)*>/,
     comment: _ => token(choice(seq('#', /[^\n]*/), /\/\*[^*]*\*+([^/*][^*]*\*+)*\//)),
   },

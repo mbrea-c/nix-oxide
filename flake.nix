@@ -23,18 +23,20 @@
             nativeCheckInputs = [ pkgs.nix pkgs.git ];
             preCheck = ''
               export NIX_REMOTE="local?root=$TMPDIR/test-store"
+              export NIX_CONFIG="experimental-features = nix-command flakes
+            flake-registry ="
               export XDG_CACHE_HOME="$TMPDIR/cache"
               nix-store --init
             '';
-            meta.mainProgram = "ox";
+            meta.mainProgram = "yax";
           };
         in {
           default = package;
-          nix-oxide = package;
-          tree-sitter-ox = pkgs.tree-sitter.buildGrammar {
-            language = "ox";
+          yax = package;
+          tree-sitter-yax = pkgs.tree-sitter.buildGrammar {
+            language = "yax";
             inherit (manifest) version;
-            src = ./tree-sitter-ox;
+            src = ./tree-sitter-yax;
             generate = true;
             doCheck = true;
             checkPhase = ''
@@ -50,13 +52,27 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           packages = self.packages.${system};
-          grammarPlugin = pkgs.neovimUtils.grammarToPlugin packages.tree-sitter-ox;
+          grammarPlugin = pkgs.neovimUtils.grammarToPlugin packages.tree-sitter-yax;
         in {
-          inherit (packages) nix-oxide tree-sitter-ox;
-          neovim-ox = pkgs.runCommand "check-neovim-ox" { } ''
+          inherit (packages) yax tree-sitter-yax;
+          fleet-module = pkgs.runCommand "check-yax-fleet-module" {
+            nativeBuildInputs = [ packages.yax pkgs.nix pkgs.git ];
+          } ''
+            export HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR/cache"
+            export NIX_REMOTE="local?root=$TMPDIR/test-store"
+            nix-store --init
+            yax export ${./examples/fleet} -o "$TMPDIR/service"
+            nix --extra-experimental-features 'nix-command flakes' eval --offline --impure --expr '
+              let
+                pkgs = import ${nixpkgs} { system = "${system}"; };
+                fleet = builtins.getFlake ("path:" + builtins.getEnv "TMPDIR" + "/service");
+              in import ${./tests/fleet-module.nix} { inherit pkgs; service = fleet.nixosModules.service; }
+            ' > "$out"
+          '';
+          neovim-yax = pkgs.runCommand "check-neovim-yax" { } ''
             export HOME="$TMPDIR"
             ${pkgs.neovim-unwrapped}/bin/nvim --headless -u NONE \
-              -l ${./tree-sitter-ox/test/neovim.lua} ${grammarPlugin} ${./examples}
+              -l ${./tree-sitter-yax/test/neovim.lua} ${grammarPlugin} ${./examples}
             touch "$out"
           '';
         });

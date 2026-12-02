@@ -36,7 +36,7 @@ pub(super) fn text_len(s: &str, indented: bool) -> usize {
 }
 
 pub(super) fn decode_text(raw: &str, t: &Token) -> Result<String> {
-    // JSON already handles Unicode escapes (including surrogate pairs). Ox
+    // JSON already handles Unicode escapes (including surrogate pairs). Yax
     // additionally accepts an escaped dollar sign, as in Nix double quotes.
     let mut json = String::from("\"");
     let mut chars = raw.chars();

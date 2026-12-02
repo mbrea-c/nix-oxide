@@ -1,3 +1,4 @@
+mod packages;
 #[path = "prepare/mod.rs"]
 mod prepare;
 mod protocol;
@@ -16,7 +17,7 @@ fn cli_help_version_and_usage_errors() {
     assert!(compile_help.contains("--check") && compile_help.contains("-o"));
     assert_eq!(
         ok(w.cli(&["-V"])).trim(),
-        concat!("ox ", env!("CARGO_PKG_VERSION"))
+        concat!("yax ", env!("CARGO_PKG_VERSION"))
     );
 
     for args in [
@@ -33,11 +34,11 @@ fn cli_help_version_and_usage_errors() {
 fn imports_keep_types_and_paths_when_output_moves() {
     let w = Workspace::new();
     w.write("data/settings.nix", "{ n = 10; }");
-    w.write("lib/add.ox", "(x: Int) => x + 1");
-    w.write("entry.ox","let f = import ./lib/add.ox; cfg = import ./data/settings.nix; in { value = f(cfg.n); file = ./data/settings.nix; }");
+    w.write("lib/add.yax", "(x: Int) => x + 1");
+    w.write("entry.yax","let f = import ./lib/add.yax; cfg = import ./data/settings.nix; in { value = f(cfg.n); file = ./data/settings.nix; }");
     fs::create_dir(w.0.join("out here")).unwrap();
-    assert!(ok(w.cli(&["check", "entry.ox"])).contains("value: Int"));
-    ok(w.cli(&["compile", "entry.ox", "-o", "out here/result.nix"]));
+    assert!(ok(w.cli(&["check", "entry.yax"])).contains("value: Int"));
+    ok(w.cli(&["compile", "entry.yax", "-o", "out here/result.nix"]));
     assert!(w.0.join("lib/add.nix").exists());
     assert_eq!(
         w.eval(
@@ -45,15 +46,15 @@ fn imports_keep_types_and_paths_when_output_moves() {
         ),
         json!([11, 10])
     );
-    w.write("entry.ox", r#"(import ./lib/add.ox)("wrong")"#);
-    fails(w.cli(&["check", "entry.ox"]), "expected Int, found String");
+    w.write("entry.yax", r#"(import ./lib/add.yax)("wrong")"#);
+    fails(w.cli(&["check", "entry.yax"]), "expected Int, found String");
 }
 
 #[test]
 fn aliases_records_lists_and_lazy_boundary_checks() {
     let w = Workspace::new();
-    w.write("policy.ox","interface Config { ports: Ports; enabled: Bool; } type Ports = List<Int>; (cfg: Config) => { inheritPorts = cfg.ports; enabled = cfg.enabled; }");
-    ok(w.cli(&["compile", "policy.ox"]));
+    w.write("policy.yax","interface Config { ports: Ports; enabled: Bool; } type Ports = List<Int>; (cfg: Config) => { inheritPorts = cfg.ports; enabled = cfg.enabled; }");
+    ok(w.cli(&["compile", "policy.yax"]));
     let call =
         "(import ./policy.nix { ports = [ 22 false ]; enabled = true; extra = throw \"unused\"; })";
     assert_eq!(
@@ -74,11 +75,11 @@ fn aliases_records_lists_and_lazy_boundary_checks() {
     );
     fails(w.nix("(import ./policy.nix 42).enabled"), "expected {");
     w.write("old.nix", "{ value = false; }");
-    w.write("entry.ox", "(import ./old.nix).value as Int");
-    ok(w.cli(&["compile", "entry.ox"]));
+    w.write("entry.yax", "(import ./old.nix).value as Int");
+    ok(w.cli(&["compile", "entry.yax"]));
     fails(
         w.nix("import ./entry.nix"),
-        "entry.ox:1: cast: expected Int",
+        "entry.yax:1: cast: expected Int",
     );
 }
 
@@ -86,10 +87,10 @@ fn aliases_records_lists_and_lazy_boundary_checks() {
 fn conditional_and_dynamic_addition_preserve_types() {
     let w = Workspace::new();
     w.write(
-        "entry.ox",
+        "entry.yax",
         "(opts) => if opts.enabled then opts.port + 2 else 22",
     );
-    ok(w.cli(&["compile", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix { enabled = false; }"), json!(22));
     assert_eq!(
         w.eval("import ./entry.nix { enabled = true; port = 20; }"),
@@ -133,42 +134,42 @@ fn diagnostics_cover_parse_names_types_fields_and_cycles() {
         ("1(2)", "cannot call Int"),
         ("true.x", "cannot select"),
         ("1 as String", "expected String"),
-        ("let x = 1; in\n bad", "entry.ox:2:2: unknown variable"),
+        ("let x = 1; in\n bad", "entry.yax:2:2: unknown variable"),
         ("{ unfinished = true }", "expected ';'"),
         ("import ./missing.nix", "missing Nix import"),
         ("42 43", "expected end of file"),
     ] {
-        w.write("entry.ox", source);
-        fails(w.cli(&["compile", "entry.ox"]), error);
+        w.write("entry.yax", source);
+        fails(w.cli(&["compile", "entry.yax"]), error);
         assert!(!w.0.join("entry.nix").exists());
     }
-    w.write("entry.ox", "import ./other.ox");
-    w.write("other.ox", "import ./entry.ox");
-    fails(w.cli(&["check", "entry.ox"]), "cyclic import");
-    w.write("flake.ox", "{ outputs = 42; }");
+    w.write("entry.yax", "import ./other.yax");
+    w.write("other.yax", "import ./entry.yax");
+    fails(w.cli(&["check", "entry.yax"]), "cyclic import");
+    w.write("flake.yax", "{ outputs = 42; }");
     fails(w.cli(&["check"]), "outputs function");
 }
 
 #[test]
 fn generated_files_are_reproducible_and_checked_before_writing() {
     let w = Workspace::new();
-    w.write("entry.ox", "import ./lib.ox");
-    w.write("lib.ox", "42");
+    w.write("entry.yax", "import ./lib.yax");
+    w.write("lib.yax", "42");
     fails(
-        w.cli(&["compile", "--check", "entry.ox"]),
+        w.cli(&["compile", "--check", "entry.yax"]),
         "missing generated",
     );
-    ok(w.cli(&["compile", "entry.ox"]));
-    ok(w.cli(&["compile", "--check", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.yax"]));
+    ok(w.cli(&["compile", "--check", "entry.yax"]));
     let first = w.read("entry.nix");
-    w.write("lib.ox", "41");
-    fails(w.cli(&["compile", "--check", "entry.ox"]), "lib.nix");
-    ok(w.cli(&["compile", "entry.ox"]));
+    w.write("lib.yax", "41");
+    fails(w.cli(&["compile", "--check", "entry.yax"]), "lib.nix");
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(first, w.read("entry.nix"));
     assert_eq!(w.eval("import ./entry.nix"), json!(41));
     w.write("entry.nix", "# hand-written\n1");
-    w.write("lib.ox", "39");
-    fails(w.cli(&["compile", "entry.ox"]), "hand-written");
+    w.write("lib.yax", "39");
+    fails(w.cli(&["compile", "entry.yax"]), "hand-written");
     assert_eq!(w.read("entry.nix"), "# hand-written\n1");
     assert_eq!(w.eval("import ./lib.nix"), json!(41));
 }
@@ -177,12 +178,12 @@ fn generated_files_are_reproducible_and_checked_before_writing() {
 fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
     let w = Workspace::new();
     w.write(
-        "entry.ox",
+        "entry.yax",
         r#"let x = base + 1; base = 1; f = (raw: Int) => (v: Int) => raw + v; in {
         "if".value = f(x)(20); text = "\${literal}\\\"\n🦊"; min = -9223372036854775808;
     }"#,
     );
-    ok(w.cli(&["compile", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(
         w.eval("import ./entry.nix"),
         json!({"if":{"value":22},"text":"${literal}\\\"\n🦊","min":i64::MIN})
@@ -192,13 +193,13 @@ fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
 #[test]
 fn grouped_parameters_and_arguments_preserve_partial_application() {
     let w = Workspace::new();
-    w.write("entry.ox", "let add = (x: Int, y: Int, z: Int,) => x + y + z; inc = add(1, 2); in [add(10, 20, 12,), inc(39), add(1)(2)(39)]");
-    ok(w.cli(&["compile", "entry.ox"]));
+    w.write("entry.yax", "let add = (x: Int, y: Int, z: Int,) => x + y + z; inc = add(1, 2); in [add(10, 20, 12,), inc(39), add(1)(2)(39)]");
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!([42, 42, 42]));
-    w.write("entry.ox", "((x, y: Int) => y)(0, true)");
-    fails(w.cli(&["check", "entry.ox"]), "expected Int, found Bool");
-    w.write("entry.ox", "(x, x) => x");
-    fails(w.cli(&["check", "entry.ox"]), "duplicate parameter x");
+    w.write("entry.yax", "((x, y: Int) => y)(0, true)");
+    fails(w.cli(&["check", "entry.yax"]), "expected Int, found Bool");
+    w.write("entry.yax", "(x, x) => x");
+    fails(w.cli(&["check", "entry.yax"]), "duplicate parameter x");
 }
 
 #[test]
@@ -252,43 +253,43 @@ fn formatting_is_idempotent_preserves_comments_and_meaning() {
     let w = Workspace::new();
     let src =
         "interface Opt{ n:Int; } # options\nlet f=(x:Opt)=>x.n+1;in{# kept\nanswer=f({n=41;});}";
-    w.write("entry.ox", src);
-    fails(w.cli(&["fmt", "--check", "entry.ox"]), "needs formatting");
+    w.write("entry.yax", src);
+    fails(w.cli(&["fmt", "--check", "entry.yax"]), "needs formatting");
     let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
-    ok(w.cli(&["fmt", "entry.ox"]));
-    assert_eq!(expected, w.read("entry.ox"));
+    ok(w.cli(&["fmt", "entry.yax"]));
+    assert_eq!(expected, w.read("entry.yax"));
     assert!(expected.contains("} # options\n") && expected.contains("{ # kept\n"));
-    ok(w.cli(&["fmt", "--check", "entry.ox"]));
+    ok(w.cli(&["fmt", "--check", "entry.yax"]));
     assert_eq!(expected, ok(w.stdin(&["fmt", "-"], expected.as_bytes())));
-    ok(w.cli(&["compile", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!({"answer":42}));
-    w.write("bad.ox", "{ x = ");
-    fails(w.cli(&["fmt", "bad.ox"]), "expected an expression");
-    assert_eq!(w.read("bad.ox"), "{ x = ");
+    w.write("bad.yax", "{ x = ");
+    fails(w.cli(&["fmt", "bad.yax"]), "expected an expression");
+    assert_eq!(w.read("bad.yax"), "{ x = ");
 }
 
 #[test]
 fn let_bindings_see_forward_references_and_respect_nested_scopes() {
     let w = Workspace::new();
     w.write(
-        "entry.ox",
+        "entry.yax",
         "let x = f(1); f = (x: Int) => x + y; y = let x = z; z = 40; in x + 1; in x",
     );
-    ok(w.cli(&["compile", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!(42));
-    w.write("entry.ox", "let x = y; y = x; in x");
-    fails(w.cli(&["check", "entry.ox"]), "recursive let binding");
-    w.write("entry.ox", "let x = 1; x = 2; in x");
-    fails(w.cli(&["check", "entry.ox"]), "duplicate let binding x");
+    w.write("entry.yax", "let x = y; y = x; in x");
+    fails(w.cli(&["check", "entry.yax"]), "recursive let binding");
+    w.write("entry.yax", "let x = 1; x = 2; in x");
+    fails(w.cli(&["check", "entry.yax"]), "duplicate let binding x");
 }
 
 #[test]
 fn formatter_keeps_selection_after_literal_import_paths() {
     let w = Workspace::new();
     w.write("old.nix", "{ field = 42; }");
-    w.write("entry.ox", "import ./old.nix  .field");
-    ok(w.cli(&["fmt", "entry.ox"]));
-    ok(w.cli(&["compile", "entry.ox"]));
+    w.write("entry.yax", "import ./old.nix  .field");
+    ok(w.cli(&["fmt", "entry.yax"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!(42));
 }
 
@@ -296,26 +297,21 @@ fn formatter_keeps_selection_after_literal_import_paths() {
 fn published_examples_interoperate_in_all_three_directions_offline() {
     let w = Workspace::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    for file in [
-        "fleet/flake.ox",
-        "fleet/policy/flake.ox",
-        "legacy/service.ox",
-    ] {
-        ok(run(
-            &root,
-            env!("CARGO_BIN_EXE_ox"),
-            &["compile", "--check", file],
-        ));
-    }
-    for file in [
-        "fleet/flake.nix",
-        "fleet/flake.lock",
-        "fleet/policy/flake.nix",
-        "fleet/policy/ssh.nix",
-        "fleet/inventory/flake.nix",
-    ] {
-        w.write(file, &fs::read_to_string(root.join(file)).unwrap());
-    }
+    ok(run(
+        &root,
+        env!("CARGO_BIN_EXE_yax"),
+        &["compile", "--check", "legacy/service.yax"],
+    ));
+    ok(run(
+        &root,
+        env!("CARGO_BIN_EXE_yax"),
+        &[
+            "export",
+            "fleet",
+            "-o",
+            w.0.join("release").to_str().unwrap(),
+        ],
+    ));
     let eval_flake = |s: &str| {
         let out = ok(run(
             &w.0,
@@ -333,52 +329,79 @@ fn published_examples_interoperate_in_all_three_directions_offline() {
         serde_json::from_str::<serde_json::Value>(&out).unwrap()
     };
     assert_eq!(
-        eval_flake("path:./fleet#nixosModules.default.services.openssh.ports"),
+        eval_flake("path:./release#nixosModules.default.services.openssh.ports"),
         json!([2222])
     );
     w.write("flake.nix",r#"{
-        inputs.policy.url = "path:./fleet/policy";
-        outputs = { self, policy }: { lib.ports = (policy.lib.ssh { enabled = true; port = 2022; }).services.openssh.ports; };
+        inputs.fleet.url = "path:./release";
+        outputs = { self, fleet }: { lib.ports = fleet.nixosModules.default.services.openssh.ports; };
     }"#);
-    assert_eq!(eval_flake("path:.#lib.ports"), json!([2022]));
+    assert_eq!(eval_flake("path:.#lib.ports"), json!([2222]));
 }
 
 #[test]
 fn pattern_defaults_whole_argument_and_reflection_match_nix() {
     let w = Workspace::new();
-    w.write("module.ox", r#"let x = 5; in (args@{ ox_x, oxBody, oxArgs, builtins, y: Int ? z + x, z: Int ? 2, ... }) =>
+    w.write("module.yax", r#"let x = 5; in (args@{ yax_x, yaxBody, yaxArgs, builtins, y: Int ? z + x, z: Int ? 2, ... }) =>
         { value = y; args = args; }"#);
-    ok(w.cli(&["compile", "module.ox"]));
+    ok(w.cli(&["compile", "module.yax"]));
     assert_eq!(
         w.eval("builtins.functionArgs (import ./module.nix)"),
         json!({
-            "ox_x":false, "oxBody":false, "oxArgs":false, "builtins":false, "y":true, "z":true
+            "yax_x":false, "yaxBody":false, "yaxArgs":false, "builtins":false, "y":true, "z":true
         })
     );
-    let apply = "let f=import ./module.nix; a={ox_x=100; oxBody=0; oxArgs=0; builtins=null; extra=true;}; in ";
+    let apply = "let f=import ./module.nix; a={yax_x=100; yaxBody=0; yaxArgs=0; builtins=null; extra=true;}; in ";
     assert_eq!(
         w.eval(&format!(
             "{apply} [(f a).value (f (a // {{z=10;}})).value ((f a).args == a)]"
         )),
         json!([7, 15, true])
     );
+    for path in ["value", "args.y"] {
+        fails(
+            w.nix(&format!("{apply} (f (a // {{y=true;}})).{path}")),
+            "y: expected Int",
+        );
+    }
     assert_eq!(
-        w.eval(&format!("{apply} (f (a // {{y=true;}})).args.y")),
+        w.eval(&format!("{apply} (f (a // {{y=true;}})).args.extra")),
         json!(true)
-    );
-    fails(
-        w.nix(&format!("{apply} (f (a // {{y=true;}})).value")),
-        "expected Int",
     );
     fails(w.nix("import ./module.nix {}"), "required argument");
 }
 
 #[test]
-fn pattern_contract_survives_ox_import_and_partial_application() {
+fn nix_callers_get_the_same_check_through_a_required_field_or_its_alias() {
     let w = Workspace::new();
-    w.write("add.ox", "(n: Int, { x: Int, y: Int ? n }) => x + y");
-    w.write("entry.ox", "let f = (import ./add.ox)(40); in f({ x=2; })");
-    ok(w.cli(&["compile", "entry.ox"]));
+    w.write(
+        "port.yax",
+        "args@{ port: Int } => { direct = port; aliased = args.port; }",
+    );
+    ok(w.cli(&["compile", "port.yax"]));
+    assert_eq!(
+        w.eval("import ./port.nix { port = 22; }"),
+        json!({"direct": 22, "aliased": 22})
+    );
+    for field in ["direct", "aliased"] {
+        fails(
+            w.nix(&format!(
+                r#"(import ./port.nix {{ port = "oops"; }}).{field}"#
+            )),
+            "port.yax:1: port: expected Int",
+        );
+    }
+}
+
+#[test]
+fn pattern_contract_survives_yax_import_and_partial_application() {
+    let w = Workspace::new();
+    w.write("add.yax", "(n: Int, { x: Int, y: Int ? n }) => x + y");
+    w.write(
+        "entry.yax",
+        "let f = (import ./add.yax)(40); in f({ x=2; })",
+    );
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!(42));
     for arg in [
         "{}",
@@ -387,8 +410,8 @@ fn pattern_contract_survives_ox_import_and_partial_application() {
         "{ x=2; extra=0; }",
         "1",
     ] {
-        w.write("entry.ox", &format!("(import ./add.ox)(40,{arg})"));
-        fails(w.cli(&["check", "entry.ox"]), "expected {");
+        w.write("entry.yax", &format!("(import ./add.yax)(40,{arg})"));
+        fails(w.cli(&["check", "entry.yax"]), "expected {");
     }
     fails(
         w.nix("(import ./add.nix) 3 { x=1; extra=null; }"),
@@ -402,8 +425,8 @@ fn pattern_contract_survives_ox_import_and_partial_application() {
         ("({ with }) => 0", "reserved Nix"),
         ("({ ..., x }) => x", "expected '}'"),
     ] {
-        w.write("bad.ox", src);
-        fails(w.cli(&["check", "bad.ox"]), err);
+        w.write("bad.yax", src);
+        fails(w.cli(&["check", "bad.yax"]), err);
     }
 }
 
@@ -412,10 +435,10 @@ fn search_paths_use_nix_lookup_scope_and_keep_ambient_resolution_lazy() {
     let w = Workspace::new();
     w.write("dependency/default.nix", "{ value = 42; }");
     w.write(
-        "entry.ox",
+        "entry.yax",
         r#"{ imported=(import <fixture>).value; unused=<missing/path>; }"#,
     );
-    ok(w.cli(&["compile", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(
         ok(run(
             &w.0,
@@ -432,7 +455,7 @@ fn search_paths_use_nix_lookup_scope_and_keep_ambient_resolution_lazy() {
         "42"
     );
     w.write(
-        "entry.ox",
+        "entry.yax",
         r#"let
       answer = <kiln/amethyst>;
       __findFile = (scope: Int, key: String) => { n=scope; name=key; };
@@ -440,7 +463,7 @@ fn search_paths_use_nix_lookup_scope_and_keep_ambient_resolution_lazy() {
       module = ({ __findFile, ... }) => <other>;
     in { result=answer; injected=module({ __findFile=(ignored,key)=>key; }); }"#,
     );
-    ok(w.cli(&["compile", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(
         w.eval("import ./entry.nix"),
         json!({"result":{"n":42,"name":"kiln/amethyst"},"injected":"other"})
@@ -454,8 +477,8 @@ fn search_paths_use_nix_lookup_scope_and_keep_ambient_resolution_lazy() {
         "<unfinished",
         "<a${b}>",
     ] {
-        w.write("bad.ox", src);
-        assert!(!w.cli(&["check", "bad.ox"]).status.success(), "{src}");
+        w.write("bad.yax", src);
+        assert!(!w.cli(&["check", "bad.yax"]).status.success(), "{src}");
     }
 }
 
@@ -474,8 +497,8 @@ fn patterns_and_search_paths_round_trip_through_the_formatter() {
     assert!(formatted.lines().all(|l| l.len() <= 32), "{formatted}");
     assert!(formatted.contains("\n  secondArgument"), "{formatted}");
     assert_eq!(ok(w.stdin(&args, formatted.as_bytes())), formatted);
-    w.write("formatted.ox", &formatted);
-    ok(w.cli(&["compile", "formatted.ox"]));
+    w.write("formatted.yax", &formatted);
+    ok(w.cli(&["compile", "formatted.yax"]));
 }
 
 #[test]
@@ -483,10 +506,10 @@ fn flake_outputs_remain_reflectable_when_an_input_shadows_nix_builtins() {
     let w = Workspace::new();
     fs::create_dir(w.0.join("out")).unwrap();
     w.write(
-        "flake.ox",
+        "flake.yax",
         "{ outputs=({ self, builtins, ... }) => { value=(builtins.value as Int) + 1; }; }",
     );
-    ok(w.cli(&["compile", "-o", "out/flake.nix", "flake.ox"]));
+    ok(w.cli(&["compile", "-o", "out/flake.nix", "flake.yax"]));
     let f = "(import ./out/flake.nix).outputs";
     assert_eq!(
         w.eval(&format!("builtins.functionArgs {f}")),
@@ -496,13 +519,13 @@ fn flake_outputs_remain_reflectable_when_an_input_shadows_nix_builtins() {
         w.eval(&format!("({f} {{self={{}}; builtins.value=41;}}).value")),
         json!(42)
     );
-    ok(w.cli(&["compile", "--check", "-o", "out/flake.nix", "flake.ox"]));
+    ok(w.cli(&["compile", "--check", "-o", "out/flake.nix", "flake.yax"]));
     w.write(
-        "out/flake.ox-outputs.nix",
-        "# Generated by nix-oxide. Edit the .ox source.\n0\n",
+        "out/flake.yax-outputs.nix",
+        "# Generated by yax. Edit the .yax source.\n0\n",
     );
     fails(
-        w.cli(&["compile", "--check", "-o", "out/flake.nix", "flake.ox"]),
+        w.cli(&["compile", "--check", "-o", "out/flake.nix", "flake.yax"]),
         "stale or missing",
     );
 }
@@ -512,7 +535,7 @@ fn bare_parameters_have_the_same_application_and_nix_pattern_semantics() {
     let w = Workspace::new();
     w.write("map.nix", "builtins.map");
     w.write(
-        "entry.ox",
+        "entry.yax",
         r#"
         interface A { x: Int; }
         interface B { y: Int; }
@@ -535,13 +558,13 @@ fn bare_parameters_have_the_same_application_and_nix_pattern_semantics() {
           f = f;
         }"#,
     );
-    ok(w.cli(&["compile", "entry.ox"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("let e=import ./entry.nix; in [e.mapped e.typed e.direct e.bound e.method e.defaults e.aliases (builtins.functionArgs e.f)]"),
         json!([[2,3],42,42,42,22,42,42,{"x":false,"bump":true}]));
-    w.write("bad.ox", "(port: Int => port)(true)");
-    fails(w.cli(&["check", "bad.ox"]), "expected Int, found Bool");
-    w.write("bad.ox", "x, y => x + y");
-    fails(w.cli(&["check", "bad.ox"]), "expected end of file");
+    w.write("bad.yax", "(port: Int => port)(true)");
+    fails(w.cli(&["check", "bad.yax"]), "expected Int, found Bool");
+    w.write("bad.yax", "x, y => x + y");
+    fails(w.cli(&["check", "bad.yax"]), "expected end of file");
 }
 
 #[test]
@@ -566,8 +589,8 @@ fn formatting_only_removes_single_parameter_list_delimiters() {
         assert!(formatted.contains(comment));
     }
     assert!(!formatted.contains(['(', ')', ',']));
-    w.write("comments.ox", &formatted);
-    ok(w.cli(&["check", "comments.ox"]));
+    w.write("comments.yax", &formatted);
+    ok(w.cli(&["check", "comments.yax"]));
 }
 
 #[test]
@@ -582,8 +605,8 @@ fn list_trailing_commas_follow_the_printed_layout() {
         assert_eq!(vertical, "[\n  1,\n  2,\n]\n");
         assert_eq!(fmt(&vertical, "6"), inline);
         assert_eq!(fmt(&inline, "5"), vertical);
-        w.write("list.ox", src);
-        ok(w.cli(&["compile", "list.ox"]));
+        w.write("list.yax", src);
+        ok(w.cli(&["compile", "list.yax"]));
         assert_eq!(w.eval("import ./list.nix"), json!([1, 2]));
     }
     for (src, width, expected) in [
@@ -681,7 +704,7 @@ fn string_interpolation_preserves_scope_escapes_and_nix_context() {
     w.write("native.nix", "x: x");
     let src = r#"let
       text = "hello ${{ value = "${name}"; }.value}!";
-      name = "Ox";
+      name = "Yax";
       fromNix = import ./native.nix;
     in {
       text = text;
@@ -693,12 +716,12 @@ fn string_interpolation_preserves_scope_escapes_and_nix_context() {
       path = "${./asset}";
       drv = "${{ outPath = name; }}";
     }"#;
-    w.write("entry.ox", src);
-    ok(w.cli(&["fmt", "--max-width", "28", "entry.ox"]));
-    ok(w.cli(&["fmt", "--max-width", "28", "--check", "entry.ox"]));
-    ok(w.cli(&["compile", "entry.ox"]));
+    w.write("entry.yax", src);
+    ok(w.cli(&["fmt", "--max-width", "28", "entry.yax"]));
+    ok(w.cli(&["fmt", "--max-width", "28", "--check", "entry.yax"]));
+    ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("let x=import ./entry.nix; in [x.text x.dollars x.block x.drv (builtins.hasContext x.path) (x.path == \"${./asset}\")]"),
-        json!(["hello Ox!", ["${name}", "$${name}", "$Ox"], "echo ${HOME}\necho \"Ox\"\n", "Ox", true, true]));
+        json!(["hello Yax!", ["${name}", "$${name}", "$Yax"], "echo ${HOME}\necho \"Yax\"\n", "Yax", true, true]));
     for (source, diagnostic) in [
         (r#""${unknown}""#, "unknown variable unknown"),
         (r#""${42}""#, "cannot interpolate Int"),
@@ -709,7 +732,7 @@ fn string_interpolation_preserves_scope_escapes_and_nix_context() {
         (r#""${}""#, "expected an expression"),
         ("''unfinished", "unterminated string"),
     ] {
-        w.write("bad.ox", source);
-        fails(w.cli(&["check", "bad.ox"]), diagnostic);
+        w.write("bad.yax", source);
+        fails(w.cli(&["check", "bad.yax"]), diagnostic);
     }
 }

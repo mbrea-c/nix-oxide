@@ -164,7 +164,12 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
         Kind::HoleStart | Kind::HoleEnd => "operator",
         Kind::Number => "number",
         Kind::Comment => "comment",
-        Kind::Symbol if matches!(t.text, "=" | "=>" | "+" | "&" | "::" | "@" | "?" | "...") => {
+        Kind::Symbol
+            if matches!(
+                t.text,
+                "=" | "=>" | "->" | "+" | "&" | "::" | "@" | "?" | "..."
+            ) =>
+        {
             "operator"
         }
         _ => return None,

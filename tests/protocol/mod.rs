@@ -33,7 +33,7 @@ fn response(frames: &[Value], id: i64) -> &Value {
     frames.iter().find(|v| v["id"] == id).unwrap()
 }
 fn open(uri: &Url, text: &str) -> Value {
-    json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"version":1,"languageId":"nix-oxide","text":text}}})
+    json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"version":1,"languageId":"yax","text":text}}})
 }
 fn shutdown() -> [Value; 2] {
     [
@@ -69,7 +69,7 @@ fn highlights(source: &str, reply: &Value, legend: &Value) -> Vec<(String, Strin
 #[test]
 fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
     let w = Workspace::new();
-    let uri = Url::from_file_path(w.0.join("colors.ox")).unwrap();
+    let uri = Url::from_file_path(w.0.join("colors.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
     let source = "interface Opt { if: Int; }\r\nlet f = (x: Opt) => x.if + 1;\r\nin { \"🦊\" = f({ if = 2; }); file = import ./old.nix; } # 尾";
     let broken = "🦊 \"unfinished\r\n# still highlighted\r\ntrue";
@@ -136,7 +136,7 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
 #[test]
 fn grouped_parameters_accept_arbitrary_line_breaks_in_the_editor() {
     let w = Workspace::new();
-    let uri = Url::from_file_path(w.0.join("multiline.ox")).unwrap();
+    let uri = Url::from_file_path(w.0.join("multiline.yax")).unwrap();
     let source = "let add = (\r\n  first: Int, # first operand\n\tsecond: Int,\nthird: Int,\n)\n=> first + second + third; in add(1,\n 2,\t3)";
     let args = ["--max-width", "23"];
     let expected = ok(w.stdin(&["fmt", args[0], args[1], "-"], source.as_bytes()));
@@ -156,11 +156,54 @@ fn grouped_parameters_accept_arbitrary_line_breaks_in_the_editor() {
 }
 
 #[test]
+fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
+    let w = Workspace::new();
+    let manifest = r#"{inputs.policy.path="./policy";outputs={policy,...}=>{port=policy.lib.ssh({port=22;});};}"#;
+    let provider = "interface Options { port: Int; } { outputs=i=>{lib.ssh=o: Options=>o.port;}; }";
+    w.write("package.yax", manifest);
+    w.write("policy/package.yax", provider);
+    let root = Url::from_file_path(w.0.join("package.yax")).unwrap();
+    let dependency = Url::from_file_path(w.0.join("policy/package.yax")).unwrap();
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize","params":{"rootUri":Url::from_directory_path(&w.0).unwrap().as_str()}}),
+        open(&root, manifest),
+        json!({"id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":root.as_str()},"position":{"line":0,"character":manifest.find("ssh(").unwrap()}}}),
+        open(&dependency, &provider.replace("Int", "String")),
+    ];
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    let hover = response(&frames, 1)["result"]["contents"]["value"]
+        .as_str()
+        .unwrap();
+    assert_eq!(hover, "({ port: Int }) -> Int");
+    let error = frames
+        .iter()
+        .filter(|f| f["params"]["uri"] == root.as_str())
+        .flat_map(|f| f["params"]["diagnostics"].as_array().into_iter().flatten())
+        .find(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("field port: expected String, found Int"))
+        })
+        .unwrap();
+    assert_eq!(
+        error["range"]["start"]["character"],
+        manifest.find("22").unwrap()
+    );
+}
+
+#[test]
 fn hover_targets_the_attribute_name_and_its_inferred_type() {
     let w = Workspace::new();
-    let flake = Url::from_file_path(w.0.join("flake.ox")).unwrap();
-    let fleet = include_str!("../../examples/fleet/flake.ox");
-    let module = Url::from_file_path(w.0.join("module.ox")).unwrap();
+    let flake = Url::from_file_path(w.0.join("flake.yax")).unwrap();
+    let fleet = r#"{
+      description = "Laptop";
+      inputs.inventory.url = "path:./inventory";
+      inputs.policy.url = "path:./policy";
+      outputs = { policy, inventory, ... } => let laptop = inventory.lib.laptop;
+        in policy.lib.ssh(laptop);
+    }"#;
+    let module = Url::from_file_path(w.0.join("module.yax")).unwrap();
     let quoted = r#"let cfg = { "🦊"."a\u002eb" = 42; }; in cfg."🦊"."a.b""#;
     let mut requests = vec![
         json!({"id":0,"method":"initialize"}),
@@ -225,7 +268,7 @@ fn hover_targets_the_attribute_name_and_its_inferred_type() {
 #[test]
 fn stdio_advertises_features_and_formats_the_unsaved_buffer() {
     let w = Workspace::new();
-    let uri = Url::from_file_path(w.0.join("example 💡.ox")).unwrap();
+    let uri = Url::from_file_path(w.0.join("example 💡.yax")).unwrap();
     let source = "{ text=\"🦊\"; count=42; }";
     let expected = ok(w.stdin(&["fmt", "-"], source.as_bytes()));
     let mut requests = vec![
@@ -253,10 +296,10 @@ fn stdio_advertises_features_and_formats_the_unsaved_buffer() {
 #[test]
 fn diagnostics_use_unsaved_imports_versions_and_utf16_ranges() {
     let w = Workspace::new();
-    w.write("lib.ox", "(n: Int) => n");
-    let entry = Url::from_file_path(w.0.join("entry.ox")).unwrap();
-    let lib = Url::from_file_path(w.0.join("lib.ox")).unwrap();
-    let initial = r#"let emoji = "🦊"; in (import ./lib.ox)(false)"#;
+    w.write("lib.yax", "(n: Int) => n");
+    let entry = Url::from_file_path(w.0.join("entry.yax")).unwrap();
+    let lib = Url::from_file_path(w.0.join("lib.yax")).unwrap();
+    let initial = r#"let emoji = "🦊"; in (import ./lib.yax)(false)"#;
     let doc = json!({"uri":lib.as_str(),"version":2});
     let mut requests = vec![
         json!({"id":0,"method":"initialize"}),
@@ -296,7 +339,7 @@ fn diagnostics_use_unsaved_imports_versions_and_utf16_ranges() {
 #[test]
 fn interface_selectors_share_parsing_hover_and_semantic_tokens() {
     let w = Workspace::new();
-    let uri = Url::from_file_path(w.0.join("host.ox")).unwrap();
+    let uri = Url::from_file_path(w.0.join("host.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
     let src = "interface A { f(self, n:Int):Int=n; }\ninterface B extends A {}\nlet a=B{}; in [(a : f)(1),a :: f(a,2)]";
     let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
@@ -351,7 +394,7 @@ fn interface_selectors_share_parsing_hover_and_semantic_tokens() {
 #[test]
 fn named_parameters_and_lookups_are_highlighted_in_unsaved_buffers() {
     let w = Workspace::new();
-    let uri = Url::from_file_path(w.0.join("module.ox")).unwrap();
+    let uri = Url::from_file_path(w.0.join("module.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
     let source = "{ xs: List\n<Int>, __findFile, ... } => { xs=xs; aspect=<kiln/amethyst>; }";
     let mut req = vec![
@@ -381,7 +424,7 @@ fn named_parameters_and_lookups_are_highlighted_in_unsaved_buffers() {
 #[test]
 fn bare_annotation_and_method_selection_have_distinct_editor_roles() {
     let w = Workspace::new();
-    let uri = Url::from_file_path(w.0.join("bare.ox")).unwrap();
+    let uri = Url::from_file_path(w.0.join("bare.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
     let source = "let inc = n:\n Int => n + 1; host = { port(self, n: Int): Int = n; }; in (host:port)(inc(41))";
     let mut req = vec![
@@ -410,7 +453,7 @@ fn bare_annotation_and_method_selection_have_distinct_editor_roles() {
 #[test]
 fn lsp_formats_lists_and_attribute_sets_at_its_configured_width() {
     let w = Workspace::new();
-    let uri = Url::from_file_path(w.0.join("lists.ox")).unwrap();
+    let uri = Url::from_file_path(w.0.join("lists.yax")).unwrap();
     let mut req = vec![
         json!({"id":0,"method":"initialize"}),
         open(&uri, "{ short=[1,]; ctx={x=1;}; long=[111,222,333]; }"),
@@ -427,7 +470,7 @@ fn lsp_formats_lists_and_attribute_sets_at_its_configured_width() {
 #[test]
 fn interpolation_hover_and_semantic_tokens_inside_embedded_lua() {
     let w = Workspace::new();
-    let uri = Url::from_file_path(w.0.join("embedded.ox")).unwrap();
+    let uri = Url::from_file_path(w.0.join("embedded.yax")).unwrap();
     let source = "host: String => { extraConfigLua = ''\r\n  print(\"🦊 ${host}\")\r\n''; }";
     let col = "  print(\"🦊 ${".encode_utf16().count();
     for augment in [true, false] {
