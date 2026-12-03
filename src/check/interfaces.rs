@@ -771,6 +771,7 @@ impl Checker<'_> {
                     | Type::Intersection(..)
                     | Type::Contract(..)
                     | Type::OpenRecord(..)
+                    | Type::Attrs(_)
                     | Type::Bound(..)
             )
         {

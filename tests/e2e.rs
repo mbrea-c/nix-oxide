@@ -209,6 +209,7 @@ fn filesystem_json_and_dictionary_methods_preserve_value_types() {
         "expected Int",
     );
     for (source, msg) in [
+        ("dict: Attrs<Dyn> => dict::keys", "known concrete receiver"),
         ("[1]:toAttrs()", "toAttrs expects"),
         ("[{name: 2, value: false}]:toAttrs()", "toAttrs expects"),
         ("./data:readDir().a as Int", "expected Int, found String"),
