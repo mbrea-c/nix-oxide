@@ -9,7 +9,6 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
     let mut compact_fields = BTreeSet::new();
     let mut patterns = BTreeSet::new();
     let mut fields = BTreeSet::new();
-    let mut field_equals = BTreeSet::new();
     let mut field_separators = BTreeSet::new();
     let mut selectors = BTreeSet::new();
     let mut names = BTreeSet::new();
@@ -21,8 +20,6 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             fields.insert(offset);
         } else if role == NameRole::FieldGroup {
             fields.insert(offset);
-        } else if role == NameRole::FieldEquals {
-            field_equals.insert(offset);
         } else if role == NameRole::FieldSeparator {
             field_separators.insert(offset);
         } else if role == NameRole::PatternDelimiter {
@@ -43,9 +40,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         {
             continue;
         }
-        if field_equals.contains(&offset) {
-            token.text = ":";
-        } else if field_separators.contains(&offset) {
+        if field_separators.contains(&offset) {
             token.text = ",";
         }
         if token.kind != Kind::Comment {

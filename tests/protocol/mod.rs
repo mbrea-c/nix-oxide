@@ -67,11 +67,40 @@ fn highlights(source: &str, reply: &Value, legend: &Value) -> Vec<(String, Strin
 }
 
 #[test]
+fn invalid_record_assignment_points_at_the_equals_sign() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("fields.yax")).unwrap();
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, "{ port = 22; }"),
+    ];
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    let diagnostic = frames
+        .iter()
+        .find(|f| f["method"] == "textDocument/publishDiagnostics")
+        .unwrap()["params"]["diagnostics"][0]
+        .clone();
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected ':'")
+    );
+    assert_eq!(
+        diagnostic["range"],
+        json!({
+            "start": {"line":0,"character":7}, "end": {"line":0,"character":8}
+        })
+    );
+}
+
+#[test]
 fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("colors.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let source = "interface Opt { if: Int; }\r\nlet f = (x: dyn Opt) => x.if + 1;\r\nin { \"🦊\" = f({ if = 2; }); file = import ./old.nix; } # 尾";
+    let source = "interface Opt { if: Int; }\r\nlet f = (x: dyn Opt) => x.if + 1;\r\nin { \"🦊\": f({ if: 2; }); file: import ./old.nix; } # 尾";
     let broken = "🦊 \"unfinished\r\n# still highlighted\r\ntrue";
     let tokens = |id| json!({"id":id,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}});
     let mut requests = vec![
@@ -108,13 +137,10 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
         ("1", "number"),
         ("in", "keyword"),
         ("\"🦊\"", "property"),
-        ("=", "operator"),
         ("f", "function"),
         ("if", "property"),
-        ("=", "operator"),
         ("2", "number"),
         ("file", "property"),
-        ("=", "operator"),
         ("import", "keyword"),
         ("./old.nix", "string"),
         ("# 尾", "comment"),
@@ -159,9 +185,9 @@ fn grouped_parameters_accept_arbitrary_line_breaks_in_the_editor() {
 #[test]
 fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
     let w = Workspace::new();
-    let manifest = r#"{inputs.policy.path="./policy";outputs={policy,...}=>{port=policy.lib.ssh({port=22;});};}"#;
+    let manifest = r#"{inputs.policy.path:"./policy";outputs:{policy,...}=>{port:policy.lib.ssh({port:22;});};}"#;
     let provider =
-        "interface Options { port: Int; } { outputs=i=>{lib.ssh=o: dyn Options=>o.port;}; }";
+        "interface Options { port: Int; } { outputs:i=>{lib.ssh:o: dyn Options=>o.port;}; }";
     w.write("package.yax", manifest);
     w.write("policy/package.yax", provider);
     let root = Url::from_file_path(w.0.join("package.yax")).unwrap();
@@ -199,14 +225,14 @@ fn hover_targets_the_attribute_name_and_its_inferred_type() {
     let w = Workspace::new();
     let flake = Url::from_file_path(w.0.join("flake.yax")).unwrap();
     let fleet = r#"{
-      description = "Laptop";
-      inputs.inventory.url = "path:./inventory";
-      inputs.policy.url = "path:./policy";
-      outputs = { policy, inventory, ... } => let laptop = inventory.lib.laptop;
+      description: "Laptop";
+      inputs.inventory.url: "path:./inventory";
+      inputs.policy.url: "path:./policy";
+      outputs: { policy, inventory, ... } => let laptop = inventory.lib.laptop;
         in policy.lib.ssh(laptop);
     }"#;
     let module = Url::from_file_path(w.0.join("module.yax")).unwrap();
-    let quoted = r#"let cfg = { "🦊"."a\u002eb" = 42; }; in cfg."🦊"."a.b""#;
+    let quoted = r#"let cfg = { "🦊"."a\u002eb": 42; }; in cfg."🦊"."a.b""#;
     let mut requests = vec![
         json!({"id":0,"method":"initialize"}),
         open(&flake, fleet),
@@ -215,31 +241,31 @@ fn hover_targets_the_attribute_name_and_its_inferred_type() {
     // Each needle starts at the key being requested. The expected range covers
     // the literal source spelling, including quotes and escapes.
     let cases = [
-        (&flake, fleet, "description =", "description", "String"),
+        (&flake, fleet, "description:", "description", "String"),
         (
             &flake,
             fleet,
-            "inputs.inventory.url =",
+            "inputs.inventory.url:",
             "inputs",
             "{ inventory: { url: String }, policy: { url: String } }",
         ),
         (
             &flake,
             fleet,
-            "inputs.policy.url =",
+            "inputs.policy.url:",
             "inputs",
             "{ inventory: { url: String }, policy: { url: String } }",
         ),
         (
             &flake,
             fleet,
-            "inventory.url =",
+            "inventory.url:",
             "inventory",
             "{ url: String }",
         ),
-        (&flake, fleet, "url = \"path:./inventory\"", "url", "String"),
+        (&flake, fleet, "url: \"path:./inventory\"", "url", "String"),
         (&flake, fleet, "ssh(laptop)", "ssh", "Dyn"),
-        (&module, quoted, r#""a\u002eb" ="#, r#""a\u002eb""#, "Int"),
+        (&module, quoted, r#""a\u002eb":"#, r#""a\u002eb""#, "Int"),
         (&module, quoted, r#""a.b""#, r#""a.b""#, "Int"),
     ];
     let mut expected = Vec::new();
@@ -271,7 +297,7 @@ fn hover_targets_the_attribute_name_and_its_inferred_type() {
 fn stdio_advertises_features_and_formats_the_unsaved_buffer() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("example 💡.yax")).unwrap();
-    let source = "{ text=\"🦊\"; count=42; }";
+    let source = "{ text:\"🦊\"; count:42; }";
     let expected = ok(w.stdin(&["fmt", "-"], source.as_bytes()));
     let mut requests = vec![
         json!({"id":0,"method":"initialize","params":{"capabilities":{}}}),
@@ -398,7 +424,7 @@ fn named_parameters_and_lookups_are_highlighted_in_unsaved_buffers() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("module.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let source = "{ xs: List\n<Int>, __findFile, ... } => { xs=xs; aspect=<kiln/amethyst>; }";
+    let source = "{ xs: List\n<Int>, __findFile, ... } => { xs:xs; aspect:<kiln/amethyst>; }";
     let mut req = vec![
         json!({"id":0,"method":"initialize"}),
         open(&uri, source),
@@ -458,7 +484,7 @@ fn lsp_formats_lists_and_attribute_sets_at_its_configured_width() {
     let uri = Url::from_file_path(w.0.join("lists.yax")).unwrap();
     let mut req = vec![
         json!({"id":0,"method":"initialize"}),
-        open(&uri, "{ short=[1,]; ctx={x=1;}; long=[111,222,333]; }"),
+        open(&uri, "{ short:[1,]; ctx:{x:1;}; long:[111,222,333]; }"),
         json!({"id":1,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri.as_str()},"options":{}}}),
     ];
     req.extend(shutdown());
@@ -473,7 +499,7 @@ fn lsp_formats_lists_and_attribute_sets_at_its_configured_width() {
 fn interpolation_hover_and_semantic_tokens_inside_embedded_lua() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("embedded.yax")).unwrap();
-    let source = "host: String => { extraConfigLua = ''\r\n  print(\"🦊 ${host}\")\r\n''; }";
+    let source = "host: String => { extraConfigLua: ''\r\n  print(\"🦊 ${host}\")\r\n''; }";
     let col = "  print(\"🦊 ${".encode_utf16().count();
     for augment in [true, false] {
         let mut requests = vec![

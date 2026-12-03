@@ -177,7 +177,6 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
             | NameRole::CompactFieldGroup
             | NameRole::FieldSeparator
             | NameRole::FieldGroup => return None,
-            NameRole::FieldEquals => "operator",
             NameRole::MethodOperator => "operator",
             NameRole::Keyword => "keyword",
             NameRole::Type => "type",

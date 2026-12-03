@@ -36,7 +36,7 @@ fn imports_keep_types_and_paths_when_output_moves() {
     let w = Workspace::new();
     w.write("data/settings.nix", "{ n = 10; }");
     w.write("lib/add.yax", "(x: Int) => x + 1");
-    w.write("entry.yax","let f = import ./lib/add.yax; cfg = import ./data/settings.nix; in { value = f(cfg.n); file = ./data/settings.nix; }");
+    w.write("entry.yax","let f = import ./lib/add.yax; cfg = import ./data/settings.nix; in { value: f(cfg.n); file: ./data/settings.nix; }");
     fs::create_dir(w.0.join("out here")).unwrap();
     assert!(ok(w.cli(&["check", "entry.yax"])).contains("value: Int"));
     ok(w.cli(&["compile", "entry.yax", "-o", "out here/result.nix"]));
@@ -54,7 +54,7 @@ fn imports_keep_types_and_paths_when_output_moves() {
 #[test]
 fn aliases_records_lists_and_lazy_boundary_checks() {
     let w = Workspace::new();
-    w.write("policy.yax","interface Config { ports: Ports; enabled: Bool; } type Ports = List<Int>; (cfg: dyn Config) => { inheritPorts = cfg.ports; enabled = cfg.enabled; }");
+    w.write("policy.yax","interface Config { ports: Ports; enabled: Bool; } type Ports = List<Int>; (cfg: dyn Config) => { inheritPorts: cfg.ports; enabled: cfg.enabled; }");
     ok(w.cli(&["compile", "policy.yax"]));
     let call =
         "(import ./policy.nix { ports = [ 22 false ]; enabled = true; extra = throw \"unused\"; })";
@@ -104,6 +104,29 @@ fn conditional_and_dynamic_addition_preserve_types() {
 }
 
 #[test]
+fn explicit_record_fields_require_colons() {
+    let w = Workspace::new();
+    for source in [
+        "{ n = 42; }",
+        r#"{ outer: { "inner" = 42 } }"#,
+        "{ den.default = {} }",
+        "struct Host { port: Int } Host { port = 22 }",
+        "enum E { V { n: Int } } E::V { n = 42 }",
+        r#""${{ n = "text" }.n}""#,
+    ] {
+        w.write("entry.yax", source);
+        for cmd in ["check", "compile", "fmt"] {
+            fails(
+                w.cli(&[cmd, "entry.yax"]),
+                "expected ':' for an attribute value",
+            );
+        }
+        assert_eq!(w.read("entry.yax"), source);
+        assert!(!w.0.join("entry.nix").exists());
+    }
+}
+
+#[test]
 fn diagnostics_cover_parse_names_types_fields_and_cycles() {
     let w = Workspace::new();
     for (source, error) in [
@@ -123,11 +146,11 @@ fn diagnostics_cover_parse_names_types_fields_and_cycles() {
             "interface A {} type B = A & { port: Int }; 1",
             "declare record fields in an interface",
         ),
-        ("{ a.b = 1; a = {}; }", "conflicting attribute"),
-        ("{ a = {}; a.b = 1; }", "conflicting attribute"),
+        ("{ a.b: 1, a: {} }", "conflicting attribute"),
+        ("{ a: {}, a.b: 1 }", "conflicting attribute"),
         ("(x: { a: Int }) => x.missing", "unknown field missing"),
         (
-            "((x: { a: Int }) => x.a)({ a = true; })",
+            "((x: { a: Int }) => x.a)({ a: true; })",
             "field a: expected Int, found Bool",
         ),
         ("[42, true]", "incompatible types"),
@@ -147,7 +170,7 @@ fn diagnostics_cover_parse_names_types_fields_and_cycles() {
     w.write("entry.yax", "import ./other.yax");
     w.write("other.yax", "import ./entry.yax");
     fails(w.cli(&["check", "entry.yax"]), "cyclic import");
-    w.write("flake.yax", "{ outputs = 42; }");
+    w.write("flake.yax", "{ outputs: 42; }");
     fails(w.cli(&["check"]), "outputs function");
 }
 
@@ -181,7 +204,7 @@ fn literals_quoted_keys_shadowing_and_nested_lambdas_survive_nix() {
     w.write(
         "entry.yax",
         r#"let x = base + 1; base = 1; f = (raw: Int) => (v: Int) => raw + v; in {
-        "if".value = f(x)(20); text = "\${literal}\\\"\n🦊"; min = -9223372036854775808;
+        "if".value: f(x)(20); text: "\${literal}\\\"\n🦊"; min: -9223372036854775808;
     }"#,
     );
     ok(w.cli(&["compile", "entry.yax"]));
@@ -207,7 +230,7 @@ fn grouped_parameters_and_arguments_preserve_partial_application() {
 fn formatting_wraps_calls_lambdas_and_lists_at_the_requested_display_width() {
     use unicode_width::UnicodeWidthStr;
     let w = Workspace::new();
-    let source = r#"{ perSystem=nix.args.open-lib-pkgs-system((lib,pkgs,system)=>lib.optionalAttrs(nix.equal(system,"x86_64-linux"),{packages.vm=pkgs.vm;})); names=["界界","界界","界界","界界"]; }"#;
+    let source = r#"{ perSystem:nix.args.open-lib-pkgs-system((lib,pkgs,system)=>lib.optionalAttrs(nix.equal(system,"x86_64-linux"),{packages.vm:pkgs.vm;})); names:["界界","界界","界界","界界"]; }"#;
     for width in [24, 44, 80, 100] {
         let width_arg = width.to_string();
         let args = ["fmt", "--max-width", &width_arg, "-"];
@@ -228,7 +251,7 @@ fn formatting_wraps_calls_lambdas_and_lists_at_the_requested_display_width() {
             );
         }
     }
-    let source = "{ value = \"a single literal wider than the budget\"; }";
+    let source = "{ value: \"a single literal wider than the budget\"; }";
     let result = ok(w.stdin(&["fmt", "--max-width", "12", "-"], source.as_bytes()));
     assert!(
         result
@@ -242,7 +265,7 @@ fn formatting_wraps_calls_lambdas_and_lists_at_the_requested_display_width() {
 #[test]
 fn formatter_separates_top_level_items_by_one_blank_line() {
     let w = Workspace::new();
-    let source = "type Port=Int;interface Host{port:Port;} # host\n\n\n# Configuration\nlet a=1;b=2;in{x=a;y=b;}";
+    let source = "type Port=Int;interface Host{port:Port;} # host\n\n\n# Configuration\nlet a=1;b=2;in{x:a;y:b;}";
     let expected = "type Port = Int;\n\ninterface Host {\n  port: Port,\n} # host\n\n# Configuration\nlet\n  a = 1;\n  b = 2;\nin {\n  x: a,\n  y: b,\n}\n";
     for input in [source, expected] {
         assert_eq!(ok(w.stdin(&["fmt", "-"], input.as_bytes())), expected);
@@ -252,7 +275,7 @@ fn formatter_separates_top_level_items_by_one_blank_line() {
 #[test]
 fn formatting_is_idempotent_preserves_comments_and_meaning() {
     let w = Workspace::new();
-    let src = "interface Opt{ n:Int; } # options\nlet f=(x:dyn Opt)=>x.n+1;in{# kept\nanswer=f({n=41;});}";
+    let src = "interface Opt{ n:Int; } # options\nlet f=(x:dyn Opt)=>x.n+1;in{# kept\nanswer:f({n:41;});}";
     w.write("entry.yax", src);
     fails(w.cli(&["fmt", "--check", "entry.yax"]), "needs formatting");
     let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
@@ -263,9 +286,9 @@ fn formatting_is_idempotent_preserves_comments_and_meaning() {
     assert_eq!(expected, ok(w.stdin(&["fmt", "-"], expected.as_bytes())));
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!({"answer":42}));
-    w.write("bad.yax", "{ x = ");
+    w.write("bad.yax", "{ x: ");
     fails(w.cli(&["fmt", "bad.yax"]), "expected an expression");
-    assert_eq!(w.read("bad.yax"), "{ x = ");
+    assert_eq!(w.read("bad.yax"), "{ x: ");
 }
 
 #[test]
@@ -343,7 +366,7 @@ fn published_examples_interoperate_in_all_three_directions_offline() {
 fn pattern_defaults_whole_argument_and_reflection_match_nix() {
     let w = Workspace::new();
     w.write("module.yax", r#"let x = 5; in (args@{ yax_x, yaxBody, yaxArgs, builtins, y: Int ? z + x, z: Int ? 2, ... }) =>
-        { value = y; args = args; }"#);
+        { value: y; args: args; }"#);
     ok(w.cli(&["compile", "module.yax"]));
     assert_eq!(
         w.eval("builtins.functionArgs (import ./module.nix)"),
@@ -376,7 +399,7 @@ fn nix_callers_get_the_same_check_through_a_required_field_or_its_alias() {
     let w = Workspace::new();
     w.write(
         "port.yax",
-        "args@{ port: Int } => { direct = port; aliased = args.port; }",
+        "args@{ port: Int } => { direct: port; aliased: args.port; }",
     );
     ok(w.cli(&["compile", "port.yax"]));
     assert_eq!(
@@ -399,15 +422,15 @@ fn pattern_contract_survives_yax_import_and_partial_application() {
     w.write("add.yax", "(n: Int, { x: Int, y: Int ? n }) => x + y");
     w.write(
         "entry.yax",
-        "let f = (import ./add.yax)(40); in f({ x=2; })",
+        "let f = (import ./add.yax)(40); in f({ x:2; })",
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!(42));
     for arg in [
         "{}",
-        "{ x=true; }",
-        "{ x=2; y=false; }",
-        "{ x=2; extra=0; }",
+        "{ x:true; }",
+        "{ x:2; y:false; }",
+        "{ x:2; extra:0; }",
         "1",
     ] {
         w.write("entry.yax", &format!("(import ./add.yax)(40,{arg})"));
@@ -436,7 +459,7 @@ fn search_paths_use_nix_lookup_scope_and_keep_ambient_resolution_lazy() {
     w.write("dependency/default.nix", "{ value = 42; }");
     w.write(
         "entry.yax",
-        r#"{ imported=(import <fixture>).value; unused=<missing/path>; }"#,
+        r#"{ imported:(import <fixture>).value; unused:<missing/path>; }"#,
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(
@@ -458,10 +481,10 @@ fn search_paths_use_nix_lookup_scope_and_keep_ambient_resolution_lazy() {
         "entry.yax",
         r#"let
       answer = <kiln/amethyst>;
-      __findFile = (scope: Int, key: String) => { n=scope; name=key; };
+      __findFile = (scope: Int, key: String) => { n:scope; name:key; };
       __nixPath = 42;
       module = ({ __findFile, ... }) => <other>;
-    in { result=answer; injected=module({ __findFile=(ignored,key)=>key; }); }"#,
+    in { result:answer; injected:module({ __findFile:(ignored,key)=>key; }); }"#,
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(
@@ -507,7 +530,7 @@ fn flake_outputs_remain_reflectable_when_an_input_shadows_nix_builtins() {
     fs::create_dir(w.0.join("out")).unwrap();
     w.write(
         "flake.yax",
-        "{ outputs=({ self, builtins, ... }) => { value=(builtins.value as Int) + 1; }; }",
+        "{ outputs:({ self, builtins, ... }) => { value:(builtins.value as Int) + 1; }; }",
     );
     ok(w.cli(&["compile", "-o", "out/flake.nix", "flake.yax"]));
     let f = "(import ./out/flake.nix).outputs";
@@ -548,14 +571,14 @@ fn bare_parameters_have_the_same_application_and_nix_pattern_semantics() {
           g = { x: Int, ... }@all => all.x + x;
           host = { port(self, n: Int): Int = 20 + n; };
         in {
-          mapped = map(n => add(1)(n), select({ xs=[1, 2]; }));
-          typed = both({ x=19; y=23; });
-          direct = (n: Int => n + 1)(41);
-          bound = (host:port)(22);
-          method = (if true then host:port else n: Int => n)(2);
-          defaults = f({ x=41; });
-          aliases = g({ x=21; });
-          f = f;
+          mapped: map(n => add(1)(n), select({ xs:[1, 2]; }));
+          typed: both({ x:19; y:23; });
+          direct: (n: Int => n + 1)(41);
+          bound: (host:port)(22);
+          method: (if true then host:port else n: Int => n)(2);
+          defaults: f({ x:41; });
+          aliases: g({ x:21; });
+          f: f;
         }"#,
     );
     ok(w.cli(&["compile", "entry.yax"]));
@@ -568,7 +591,7 @@ fn bare_parameters_have_the_same_application_and_nix_pattern_semantics() {
 }
 
 #[test]
-fn formatting_only_removes_single_parameter_list_delimiters() {
+fn formatting_removes_redundant_lambda_delimiters() {
     let w = Workspace::new();
     let fmt = |s: &str| ok(w.stdin(&["fmt", "-"], s.as_bytes()));
     for (input, expected) in [
@@ -577,6 +600,14 @@ fn formatting_only_removes_single_parameter_list_delimiters() {
         ("({ x, ... }@args,) => args.x", "{ x, ... }@args => args.x"),
         ("(x,y)=>(z)=>x+y+z", "(x, y) => z => x + y + z"),
         ("(obj:method)(1)", "(obj:method)(1)"),
+        (
+            "lib.mapAttrs((((hostName,_)=>mkAspectDag({hostName}))),hosts)",
+            "lib.mapAttrs((hostName, _) => mkAspectDag({ hostName }), hosts)",
+        ),
+        ("f(xs, (x => x))", "f(xs, x => x)"),
+        ("f((<T>(x: T) => x))", "f(<T>(x: T) => x)"),
+        ("f((x => x)(42))", "f((x => x)(42))"),
+        ("f((x => x) as Dyn)", "f((x => x) as Dyn)"),
     ] {
         let formatted = fmt(input);
         assert_eq!(formatted, format!("{expected}\n"));
@@ -623,9 +654,9 @@ fn list_trailing_commas_follow_the_printed_layout() {
             "20",
             "[\n  1, # first\n  2, # last\n]\n",
         ),
-        ("[{ k=1; }]", "80", "[{ k: 1 }]\n"),
+        ("[{ k:1; }]", "80", "[{ k: 1 }]\n"),
         (
-            "[{ k=1; other=2; }]",
+            "[{ k:1; other:2; }]",
             "80",
             "[\n  {\n    k: 1,\n    other: 2,\n  },\n]\n",
         ),
@@ -649,7 +680,7 @@ fn single_field_attribute_sets_fit_in_bindings_and_calls() {
     let w = Workspace::new();
     let fmt =
         |src: &str, width: &str| ok(w.stdin(&["fmt", "--max-width", width, "-"], src.as_bytes()));
-    let src = "{root=den.lib.resolveEntity(\"host\",{\nhost=host;\n});ctx={\nhost=host;\n};}";
+    let src = "{root:den.lib.resolveEntity(\"host\",{\nhost:host;\n});ctx:{\nhost:host;\n};}";
     let flat =
         "{\n  root: den.lib.resolveEntity(\"host\", { host: host }),\n  ctx: { host: host },\n}\n";
     let wrapped_call = "{\n  root: den.lib.resolveEntity(\n    \"host\",\n    { host: host }\n  ),\n  ctx: { host: host },\n}\n";
@@ -657,39 +688,39 @@ fn single_field_attribute_sets_fit_in_bindings_and_calls() {
         (src, "54", flat),
         (src, "53", wrapped_call),
         (
-            "{ctx={host=host;};a=0;}",
+            "{ctx:{host:host;};a:0;}",
             "21",
             "{\n  ctx: {\n    host: host,\n  },\n  a: 0,\n}\n",
         ),
         (
-            "{host=host; # keep\n}",
+            "{host:host; # keep\n}",
             "120",
             "{\n  host: host, # keep\n}\n",
         ),
         (
-            "{host=let x=1; in x;}",
+            "{host:let x=1; in x;}",
             "120",
             "{\n  host: let\n    x = 1;\n  in x,\n}\n",
         ),
         (
-            "{ nested.foo={x=1;}; }",
+            "{ nested.foo:{x:1;}; }",
             "120",
             "{ nested.foo: { x: 1 } }\n",
         ),
         (
-            "{ x={a=1; b=2;}; }",
+            "{ x:{a:1; b:2;}; }",
             "120",
             "{\n  x: {\n    a: 1,\n    b: 2,\n  },\n}\n",
         ),
-        ("Host {port=2;}", "120", "Host { port: 2 }\n"),
+        ("Host {port:2;}", "120", "Host { port: 2 }\n"),
         (
             "{ f(self): Int = 3; }",
             "120",
             "{\n  f(self): Int = 3,\n}\n",
         ),
-        ("[1,{x=1;}]", "10", "[\n  1,\n  {\n    x: 1,\n  },\n]\n"),
-        ("{x=\"界\";}", "11", "{ x: \"界\" }\n"),
-        ("{x=\"界\";}", "10", "{\n  x: \"界\",\n}\n"),
+        ("[1,{x:1;}]", "10", "[\n  1,\n  {\n    x: 1,\n  },\n]\n"),
+        ("{x:\"界\";}", "11", "{ x: \"界\" }\n"),
+        ("{x:\"界\";}", "10", "{\n  x: \"界\",\n}\n"),
     ] {
         let actual = fmt(input, width);
         assert_eq!(actual, expected, "{input} at width {width}");
@@ -704,18 +735,18 @@ fn string_interpolation_preserves_scope_escapes_and_nix_context() {
     w.write("asset", "hello\n");
     w.write("native.nix", "x: x");
     let src = r#"let
-      text = "hello ${{ value = "${name}"; }.value}!";
+      text = "hello ${{ value: "${name}"; }.value}!";
       name = "Yax";
       fromNix = import ./native.nix;
     in {
-      text = text;
-      dollars = ["\${name}", "$${name}", "\u0024${name}"];
-      block = ''
+      text: text;
+      dollars: ["\${name}", "$${name}", "\u0024${name}"];
+      block: ''
         echo ''${HOME}
         echo "${fromNix(name)}"
       '';
-      path = "${./asset}";
-      drv = "${{ outPath = name; }}";
+      path: "${./asset}";
+      drv: "${{ outPath: name; }}";
     }"#;
     w.write("entry.yax", src);
     ok(w.cli(&["fmt", "--max-width", "28", "entry.yax"]));
@@ -727,8 +758,8 @@ fn string_interpolation_preserves_scope_escapes_and_nix_context() {
         (r#""${unknown}""#, "unknown variable unknown"),
         (r#""${42}""#, "cannot interpolate Int"),
         (r#""${true}""#, "cannot interpolate Bool"),
-        (r#""${{ outPath = 42; }}""#, "cannot interpolate"),
-        (r#""${{ __toString = true; }}""#, "cannot interpolate"),
+        (r#""${{ outPath: 42; }}""#, "cannot interpolate"),
+        (r#""${{ __toString: true; }}""#, "cannot interpolate"),
         (r#"let a="${a}"; in a"#, "recursive let binding"),
         (r#""${}""#, "expected an expression"),
         ("''unfinished", "unterminated string"),

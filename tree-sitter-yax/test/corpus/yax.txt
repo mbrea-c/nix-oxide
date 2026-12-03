@@ -8,7 +8,7 @@ interface Host extends A, B {
   bump(self, by: Int,): Int = self.port + by;
   enabled(self): Bool;
 }
-Host { port = 22; }
+Host { port: 22; }
 
 ---
 
@@ -134,9 +134,9 @@ Let, conditionals, imports and contextual attribute names
 ========================
 
 let load = x => import ./settings.nix; in if true then {
-  type.if = load(<kiln/host>);
-  "quoted key" = "a\n";
-} else { in = -1; }
+  type.if: load(<kiln/host>);
+  "quoted key": "a\n";
+} else { in: -1; }
 
 ---
 
@@ -241,23 +241,22 @@ Precedence of lambda bodies and chained postfix operations
 Incremental recovery at an incomplete field
 ========================
 
-{ host = ; }
+{ host: ; }
 
 ---
 
 (source_file
   (attribute_set
-    (attribute
-      (attribute_path
-        (identifier))
-      (MISSING identifier))))
+    (attribute_shorthand
+      (identifier))
+    (ERROR)))
 
 ========================
 Indented script and nested Yax interpolation
 ========================
 
-{ text = /* bash */ ''
-  echo ''${HOME} ${{ value = "hello ${host}"; }.value}
+{ text: /* bash */ ''
+  echo ''${HOME} ${{ value: "hello ${host}"; }.value}
 ''; }
 
 ---
@@ -593,3 +592,16 @@ in (s: dyn Backend) => <Ssh as Backend>::endpoint(keep(Ssh { host: "dev" }))
                     (identifier))
                   (string
                     (string_content)))))))))))
+
+========================
+Nix-style attribute assignment is a syntax error
+========================
+
+{ port = 22; }
+
+---
+
+(source_file
+  (attribute_set
+    (attribute_shorthand (identifier))
+    (ERROR (integer))))

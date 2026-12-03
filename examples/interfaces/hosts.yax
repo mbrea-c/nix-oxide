@@ -1,35 +1,35 @@
 interface HasPort {
-  port: Int;
+  port: Int,
 }
 
 interface PortRange extends HasPort {
-  portAt(self, offset: Int): Int = self.port + offset;
+  portAt(self, offset: Int): Int = self.port + offset,
 }
 
 interface Named {
-  name: String;
+  name: String,
 }
 
 interface Service extends Named, PortRange {}
 
 let
   ssh = Service {
-    name = "ssh";
-    port = 22;
+    name: "ssh",
+    port: 22,
   };
   webAt = port: Int => Service {
-    name = "web";
-    port = port;
-    portAt(self, offset) = self.port + offset + 1000;
+    name: "web",
+    port: port,
+    portAt(self, offset) = self.port + offset + 1000,
   };
   web = webAt(80);
   describe = s: dyn Named & dyn PortRange => {
-    name = s.name;
-    nextPort = s:portAt(1);
+    name: s.name,
+    nextPort: s:portAt(1),
   };
   fromWeb = web::portAt;
 in {
-  service = describe(ssh);
-  bound = web:portAt(1);
-  rebound = fromWeb(webAt(22), 1);
+  service: describe(ssh),
+  bound: web:portAt(1),
+  rebound: fromWeb(webAt(22), 1),
 }

@@ -33,7 +33,7 @@ fn source_only_flake_caches_edits_assets_and_dynamically_discovered_modules() {
     let w = Workspace::new();
     w.write(
         "project/flake.yax",
-        "{ outputs=(inputs)=>(import ./entry.nix); }",
+        "{ outputs:(inputs)=>(import ./entry.nix); }",
     );
     w.write(
         "project/entry.nix",
@@ -83,11 +83,11 @@ fn update_writes_source_lock_and_preserves_relative_source_only_input() {
     let w = Workspace::new();
     w.write(
         "project/flake.yax",
-        r#"{ inputs.policy.url="path:./policy"; outputs=(inputs)=>{ n=inputs.policy.lib.n; }; }"#,
+        r#"{ inputs.policy.url:"path:./policy"; outputs:(inputs)=>{ n:inputs.policy.lib.n; }; }"#,
     );
     w.write(
         "project/policy/flake.yax",
-        "{ outputs=(inputs)=>{ lib.n=3; }; }",
+        "{ outputs:(inputs)=>{ lib.n:3; }; }",
     );
     let result = yax(&w, &["update"]);
     ok(result);
@@ -107,7 +107,7 @@ fn update_writes_source_lock_and_preserves_relative_source_only_input() {
 #[test]
 fn failed_preparation_preserves_native_files_and_confines_yax_imports() {
     let w = Workspace::new();
-    w.write("project/flake.yax", "{ outputs=(i)=>{}; }");
+    w.write("project/flake.yax", "{ outputs:(i)=>{}; }");
     w.write("project/flake.nix", "# maintained by hand\n{}");
     fails(yax(&w, &["flake-ref"]), "hand-written");
     assert_eq!(w.read("project/flake.nix"), "# maintained by hand\n{}");

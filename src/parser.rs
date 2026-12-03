@@ -268,7 +268,6 @@ pub enum NameRole {
     CompactFieldGroup,
     MethodOperator,
     Variant,
-    FieldEquals,
     FieldSeparator,
     FieldGroup,
     Keyword,
@@ -866,6 +865,22 @@ impl<'a> Parser<'a, '_> {
     fn expr(&mut self) -> Result<Expr> {
         self.expression(true)
     }
+    fn call_argument(&mut self) -> Result<Expr> {
+        let mut first = self.i;
+        let arg = self.expr()?;
+        if matches!(arg.form, Form::Lambda(..) | Form::Generic(..)) {
+            // Only peel groups enclosing the entire argument. The parameter
+            // list and groups used to call or select from a lambda must stay.
+            let mut last = self.i - 1;
+            while self.tokens[first].text == "(" && self.closes[first] == Some(last) {
+                (self.mark)(self.tokens[first].span.start, NameRole::OptionalDelimiter);
+                (self.mark)(self.tokens[last].span.start, NameRole::OptionalDelimiter);
+                first += 1;
+                last -= 1;
+            }
+        }
+        Ok(arg)
+    }
     fn expression(&mut self, constructor: bool) -> Result<Expr> {
         let mut e = self.postfix(constructor)?;
         while self.take("+") {
@@ -937,7 +952,7 @@ impl<'a> Parser<'a, '_> {
                             form: Form::Unit,
                         }
                     } else {
-                        self.expr()?
+                        self.call_argument()?
                     };
                     e = Expr {
                         span: start..arg.span.end,
@@ -1012,9 +1027,7 @@ impl<'a> Parser<'a, '_> {
             let value = if self.take(":") {
                 self.expr()?
             } else if self.cur().text == "=" {
-                let token = self.bump();
-                (self.mark)(token.span.start, NameRole::FieldEquals);
-                self.expr()?
+                return Err(self.error("expected ':' for an attribute value, found '='"));
             } else {
                 let name = &key[0].name;
                 if key.len() != 1
@@ -1282,14 +1295,14 @@ impl<'a> Parser<'a, '_> {
             self.expect("::")?;
             let method = self.named_key(NameRole::Function)?;
             self.expect("(")?;
-            let receiver = self.expr()?;
+            let receiver = self.call_argument()?;
             let mut form = Form::Qualified(target, contract, method, Box::new(receiver));
             while self.take(",") && self.cur().text != ")" {
                 let left = Expr {
                     span: start..self.cur().span.start,
                     form,
                 };
-                form = Form::Call(Box::new(left), Box::new(self.expr()?));
+                form = Form::Call(Box::new(left), Box::new(self.call_argument()?));
             }
             self.expect(")")?;
             form

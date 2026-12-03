@@ -82,7 +82,7 @@ module.exports = grammar({
     parenthesized_expression: $ => seq('(', $._expression, ')'),
     list: $ => seq('[', optional(commaList($._expression)), ']'),
     attribute_set: $ => seq('{', members(choice($.attribute, $.attribute_shorthand, $.method_definition)), '}'),
-    attribute: $ => seq($.attribute_path, choice(':', '='), field('value', $._expression)),
+    attribute: $ => seq($.attribute_path, ':', field('value', $._expression)),
     attribute_shorthand: $ => $.identifier,
     attribute_path: $ => seq($._key, repeat(seq('.', $._key))),
     constructor: $ => seq(field('type', $.identifier), optional($.type_arguments), $.attribute_set),

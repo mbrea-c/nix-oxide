@@ -15,13 +15,13 @@ fn default_override_bound_unbound_and_function_fields_evaluate_in_nix() {
         interface HasPort { port: Int; }
         type View = dyn Named & dyn Ports;
         let
-          a = Service { name="a"; port=10; portAt=(x)=>99; };
-          b = Service { name="b"; port=20; portAt(self, x)=self.port+x+100; };
+          a = Service { name:"a"; port:10; portAt:(x)=>99; };
+          b = Service { name:"b"; port:20; portAt(self, x)=self.port+x+100; };
           view = (s: View) => s:portAt(1);
           f = b::portAt;
           map = import ./map.nix;
-        in { field=a.portAt(3); bound=(a:portAt)(3); ports=map(a:portAt,[1,2]);
-             override=view(b); rebound=f(b,3); a=a; b=b; }
+        in { field:a.portAt(3); bound:(a:portAt)(3); ports:map(a:portAt,[1,2]);
+             override:view(b); rebound:f(b,3); a:a; b:b; }
     "#,
     );
     ok(w.cli(&["compile", "hosts.yax"]));
@@ -34,7 +34,7 @@ fn default_override_bound_unbound_and_function_fields_evaluate_in_nix() {
 #[test]
 fn anonymous_methods_capture_lexical_values_and_can_call_each_other() {
     let w = Workspace::new();
-    w.write("entry.yax",r#"let a = { port=20; next(self,n:Int):Int=self.port+n; twice(self,n:Int)=self:next(n)+self:next(n); value(self):Int=k; }; k=3;
+    w.write("entry.yax",r#"let a = { port:20; next(self,n:Int):Int=self.port+n; twice(self,n:Int)=self:next(n)+self:next(n); value(self):Int=k; }; k=3;
       in [a:twice(1), a:value(), (a::value)(a)()]"#);
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!([42, 3, 3]));
@@ -114,9 +114,9 @@ fn interfaces_report_invalid_programs_before_writing() {
             "incompatible signature",
         ),
         ("interface A { f(self,x:Int):Int=false; } 1", "expected Int"),
-        ("interface A { v:Int; } A {v=false;}", "expected"),
+        ("interface A { v:Int; } A {v:false;}", "expected"),
         ("interface A { v:Int; } A {}", "expected"),
-        ("let a={f=(x)=>x;}; in a:f(1)", "unknown method"),
+        ("let a={f:(x)=>x;}; in a:f(1)", "unknown method"),
         (
             "interface A { f(self,x:Int):Int=x; } A {}.f(1)",
             "unknown field",
@@ -143,7 +143,7 @@ fn interfaces_report_invalid_programs_before_writing() {
 #[test]
 fn formatter_preserves_selectors_annotations_and_top_level_item_boundaries() {
     let w = Workspace::new();
-    let source = "type N=Int;interface A{v:N;f(self,x:N):N=self.v+x;}interface B extends A{}\nlet a=B{v=40;};in(a : f)(2)";
+    let source = "type N=Int;interface A{v:N;f(self,x:N):N=self.v+x;}interface B extends A{}\nlet a=B{v:40;};in(a : f)(2)";
     w.write("entry.yax", source);
     ok(w.cli(&["fmt", "entry.yax"]));
     let formatted = w.read("entry.yax");
@@ -157,7 +157,7 @@ fn formatter_preserves_selectors_annotations_and_top_level_item_boundaries() {
 #[test]
 fn inherited_unbound_method_rejects_a_different_concrete_receiver() {
     let w = Workspace::new();
-    w.write("entry.yax","interface A { n:Int; f(self,x:Int):Int=self.n+x; } interface B extends A { extra:Bool; } let a=B{n=1;extra=true; comment=2;}; b=A{n=40;}; in a::f(b,2)");
+    w.write("entry.yax","interface A { n:Int; f(self,x:Int):Int=self.n+x; } interface B extends A { extra:Bool; } let a=B{n:1;extra:true; comment:2;}; b=A{n:40;}; in a::f(b,2)");
     fails(w.cli(&["check", "entry.yax"]), "expected");
 }
 
@@ -181,12 +181,12 @@ fn raw_method_tables_keep_their_receiver_contract_at_a_dynamic_boundary() {
     fails(w.cli(&["check", "entry.yax"]), "concrete receiver");
     w.write(
         "entry.yax",
-        "interface A { f(self,n:Int):Int; } { __methods.f=(receiver:Int,n:Int)=>receiver+n; } as dyn A",
+        "interface A { f(self,n:Int):Int; } { __methods.f:(receiver:Int,n:Int)=>receiver+n; } as dyn A",
     );
     fails(w.cli(&["check", "entry.yax"]), "expected");
     w.write(
         "entry.yax",
-        "let a={__methods.f=(receiver,n:Int)=>receiver+n;}; in a::f(40,2)",
+        "let a={__methods.f:(receiver,n:Int)=>receiver+n;}; in a::f(40,2)",
     );
     ok(w.cli(&["compile", "entry.yax"]));
     assert_eq!(w.eval("import ./entry.nix"), json!(42));
@@ -195,7 +195,7 @@ fn raw_method_tables_keep_their_receiver_contract_at_a_dynamic_boundary() {
 #[test]
 fn flake_outputs_can_use_defaults_that_construct_other_interfaces() {
     let w = Workspace::new();
-    w.write("flake.yax","interface A { answer(self):Int=B {}:number(); } interface B { number(self):Int=42; } { outputs=(inputs)=>{lib.answer=A {}:answer();}; }");
+    w.write("flake.yax","interface A { answer(self):Int=B {}:number(); } interface B { number(self):Int=42; } { outputs:(inputs)=>{lib.answer:A {}:answer();}; }");
     ok(w.cli(&["compile"]));
     assert_eq!(
         ok(support::run(
@@ -219,9 +219,9 @@ fn flake_outputs_can_use_defaults_that_construct_other_interfaces() {
 #[test]
 fn anonymous_unbound_method_requires_its_own_concrete_receiver() {
     let w = Workspace::new();
-    let defs = "let proto={n=1; unrelated=true; f(self,p:Int)=self.n+p;}; in ";
-    w.write("entry.yax", &format!("{defs} proto::f({{n=40;}},2)"));
+    let defs = "let proto={n:1; unrelated:true; f(self,p:Int)=self.n+p;}; in ";
+    w.write("entry.yax", &format!("{defs} proto::f({{n:40;}},2)"));
     fails(w.cli(&["check", "entry.yax"]), "expected");
-    w.write("entry.yax", &format!("{defs} proto::f({{n=false;}},2)"));
+    w.write("entry.yax", &format!("{defs} proto::f({{n:false;}},2)"));
     fails(w.cli(&["check", "entry.yax"]), "expected");
 }

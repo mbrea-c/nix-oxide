@@ -72,8 +72,7 @@ options: dyn Options => {
   file-local and can refer to later declarations.
 - **Values.** Write fields as `field: value` and separate them with commas.
   `{ host }` is shorthand for `{ host: host }`. Records support dotted and
-  quoted keys. The parser still accepts `field = value;` during migration and
-  `yax fmt` rewrites it. Use comma-separated lists, relative paths, integer addition,
+  quoted keys. Use comma-separated lists, relative paths, integer addition,
   and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
 - **Strings.** `"hello ${name}"` interpolates an Yax expression. Double-quoted strings
   accept JSON escapes and `\${name}` produces literal `${name}`. Indented multiline
@@ -107,7 +106,7 @@ options: dyn Options => {
 
   ```text
   { __findFile, ... } => {
-    kiln.gaming.includes = [<kiln/amethyst>];
+    kiln.gaming.includes: [<kiln/amethyst>]
   }
   ```
 
@@ -477,7 +476,7 @@ server command to `["yax", "lsp", "--max-width", "80"]`. A wrapped parameter
 or argument list puts each item on its own line. List literals use `[a, b]` on
 one line and a trailing comma after the last item when printed vertically.
 The parser accepts either spelling. A single-field attribute set prints as
-`{ host = host; }` when it fits. Comments inside the set and multiline field
+`{ host: host }` when it fits. Comments inside the set and multiline field
 values keep it expanded. A single token, such as a
 string literal, can exceed the limit. Whitespace between tokens is optional
 where the tokens can still be distinguished.
@@ -527,7 +526,7 @@ and fold queries. The parser name is `yax` and the Neovim filetype is
 Open an `.yax` file and run `:InspectTree` to browse the syntax tree or
 `:Inspect` to see the captures under the cursor. Lua in `extraConfigLua` and `__raw`, shell in `script` and build phases, and
 Vimscript in `extraConfigVim` are highlighted using the embedded language's parser.
-For an arbitrary field, write `value = /* sql */ "select 1";` or put `# sql`
+For an arbitrary field, write `value: /* sql */ "select 1"` or put `# sql`
 on the line before the string. The corresponding Tree-sitter language must be
 installed. Inside `${…}`, highlighting and hover use the Yax expression.
 
