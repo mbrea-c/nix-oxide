@@ -161,7 +161,7 @@ fn emit_file(
         qualified,
     };
     let body = emit(&file.body, path, buffers, stack, &declarations, manifest);
-    let mut bindings = String::new();
+    let mut bindings = String::from("yax_null = null; ");
     for methods in file
         .interfaces
         .values()
@@ -179,11 +179,7 @@ fn emit_file(
             }
         }
     }
-    if bindings.is_empty() {
-        body
-    } else {
-        format!("(let {bindings}in {body})")
-    }
+    format!("(let {bindings}in {body})")
 }
 
 struct Declarations {
@@ -444,7 +440,7 @@ fn emit(
         Call(f, x) => format!("(({}) ({}))", sub(f), sub(x)),
         Generic(_, v) | Specialize(v, _) | Cast(v, _) => sub(v),
         If(c, a, b) => format!("(if {} then {} else {})", sub(c), sub(a), sub(b)),
-        Add(a, b) => format!("({} + {})", sub(a), sub(b)),
+        Binary(op, a, b) => format!("({} {} {})", sub(a), op.symbol(), sub(b)),
         Lookup(s) => format!("<{s}>"),
         ImportLookup(x) => format!("(import {})", sub(x)),
     }

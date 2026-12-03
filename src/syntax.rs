@@ -43,6 +43,7 @@ pub enum Type {
     Path,
     Dyn,
     List(Box<Type>),
+    Attrs(Box<Type>),
     Record(BTreeMap<String, Type>),
     OpenRecord(BTreeMap<String, Type>),
     Pattern {
@@ -51,6 +52,8 @@ pub enum Type {
         open: bool,
     },
     Function(Box<Type>, Box<Type>),
+    // Builtin overloads have disjoint primitive argument types.
+    Overload(Vec<(Type, Type)>),
     Enum(EnumType),
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -143,6 +146,14 @@ impl fmt::Display for Type {
             Self::Recursive(name, args) => display_application(f, name, args),
             Self::Receiver => f.write_str("Self"),
             Self::List(t) => write!(f, "List<{t}>"),
+            Self::Attrs(t) => write!(f, "Attrs<{t}>"),
+            Self::Overload(cases) => f.write_str(
+                &cases
+                    .iter()
+                    .map(|(a, b)| format!("({a} -> {b})"))
+                    .collect::<Vec<_>>()
+                    .join(" & "),
+            ),
             Self::Function(a, b) => write!(f, "({a}) -> {b}"),
             Self::Pattern {
                 fields,
@@ -214,6 +225,7 @@ pub enum TypeForm {
     Intersection(Vec<Annotation>),
     Merge(Vec<Annotation>),
     List(Box<Annotation>),
+    Attrs(Box<Annotation>),
     Record(BTreeMap<String, Annotation>),
     OpenRecord(BTreeMap<String, Annotation>),
 }
@@ -347,6 +359,25 @@ pub struct MatchArm {
     pub body: Expr,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Append,
+    Equal,
+    NotEqual,
+}
+
+impl BinaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Append => "++",
+            Self::Equal => "==",
+            Self::NotEqual => "!=",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Form {
     Qualified(AttributeKey, AttributeKey, AttributeKey, Box<Expr>),
@@ -378,5 +409,5 @@ pub enum Form {
     Cast(Box<Expr>, Annotation),
     Import(String),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
-    Add(Box<Expr>, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
 }

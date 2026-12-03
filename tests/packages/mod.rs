@@ -124,6 +124,19 @@ fn manifest_evaluation_forces_only_demanded_metadata() {
     fails(w.cli(&["lock"]), "recursion");
 }
 #[test]
+fn manifest_operators_and_methods_find_the_same_input_as_the_checker() {
+    let w = Workspace::new();
+    fleet(&w);
+    let manifest = w.read("package.yax").replace(
+        "\"./policy\"",
+        r#"if (["p"] ++ ["olicy"]):length() == 2 then "./" + "POLICY":replaceStrings(["POLICY"], ["policy"]) else null"#,
+    );
+    w.write("package.yax", &manifest);
+    ok(w.cli(&["lock"]));
+    ok(w.cli(&["check"]));
+}
+
+#[test]
 fn follows_checks_the_callers_used_signature_including_return_types() {
     let w = Workspace::new();
     w.write("provider/package.yax",r#"{inputs.helper.path:"../original"; outputs:{helper,...}=>{lib.n:helper.lib.parse("42");};}"#);

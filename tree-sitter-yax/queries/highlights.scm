@@ -1,5 +1,6 @@
 (comment) @comment
 (identifier) @variable
+((identifier) @constant.builtin (#eq? @constant.builtin "null"))
 (integer) @number
 (float) @number.float
 (boolean) @boolean
@@ -11,7 +12,7 @@
 ["pub" "mod" "from" "let" "in" "as"] @keyword
 ["if" "then" "else" "match"] @keyword.conditional
 "import" @keyword.import
-["=" "->" "=>" "+" "&" "?" "@"] @operator
+["=" "->" "=>" "+" "++" "==" "!=" "&" "?" "@"] @operator
 ["(" ")" "[" "]" "{" "}" "<" ">"] @punctuation.bracket
 ["." "," ";" ":"] @punctuation.delimiter
 ["..." ".." "_"] @punctuation.special
@@ -32,7 +33,7 @@
 (type_name) @type
 ((type_name) @type.builtin
   (#any-of? @type.builtin "Bool" "Int" "Float" "String" "Path" "Dyn" "Self"))
-"List" @type.builtin
+["List" "Attrs"] @type.builtin
 
 (attribute_path (_) @property)
 (type_field name: (_) @property)

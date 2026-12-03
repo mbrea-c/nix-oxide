@@ -65,7 +65,7 @@ options: dyn Options => {
 ```
 
 - **Types.** Use `Bool`, `Int` (signed 64-bit), `Float` (64-bit floating point), `String`, `Path`, `Dyn`,
-  `List<T>`, and structural records. A record annotation describes required
+  `List<T>`, `Attrs<T>` (string keys with values of type `T`), and structural records. A record annotation describes required
   fields and accepts extra fields. Declare named record shapes with `interface`.
   Use `type` to alias existing types, as in `type Port = Int;`,
   `type Hosts = List<Host>;`, or `type View = dyn Named & dyn Ports;`. Aliases are
@@ -73,10 +73,10 @@ options: dyn Options => {
 - **Values.** Write fields as `field: value` and separate them with commas.
   `{ host }` is shorthand for `{ host: host }`. Records support dotted and
   quoted keys. Select a computed string key with `den.hosts.${system}.${hostName}`.
-  A literal string key retains the field’s declared type. A runtime key gives `Dyn`.
+  A literal string key retains the field’s declared type. A runtime key gives `T` on `Attrs<T>` and `Dyn` on a structural record. Missing keys raise a Nix evaluation error.
   Float literals include `0.9`, `-1.25`, and `1e-3`. Adding an `Int` and a `Float`
   produces a `Float`. A `Float` annotation requires a floating-point value.
-  Use comma-separated lists, relative paths,
+  Use `null` for the Nix null value, comma-separated lists, relative paths,
   and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
 - **Strings.** `"hello ${name}"` interpolates an Yax expression. Double-quoted strings
   accept JSON escapes and `\${name}` produces literal `${name}`. Indented multiline
@@ -173,7 +173,28 @@ uses the same bound method to build a string theme and an integer theme.
 | --- | --- |
 | `List<T>` | `:map(f)`, `:filter(predicate)`, `:any(predicate)`, `:all(predicate)`, `:length()` |
 | `List<T>` | `:fold(initial, (acc, item) => ...)` uses Nix’s strict left fold and returns the initial value for an empty list |
+| `List<T>` | `:append(other)` concatenates two lists. `entries:toAttrs()` turns a list of records with `name: String` and `value: T` into `Attrs<T>` |
 | Attribute set | `:keys()`, `:values()`, `:mapAttrs((name, value) => ...)` |
+| Path or path string | `:readFile()` returns the contents as a `String`, `:readDir()` returns an `Attrs<String>` of entry kinds, and `:baseNameOf()` returns the final path component |
+| String | `:replaceStrings(from, to)` takes two lists of strings. `:fromJSON()` returns `Dyn` until you check its shape with `as` |
+| Nix-convertible values | `:toJSON()` and `:toString()` use the corresponding Nix conversions. Nix reports conversion errors when it forces the value |
+
+Write `left ++ right` to concatenate lists, `a == b` or `a != b` to compare values, and
+`a + b` for numeric addition or string and path concatenation. With two string or
+path operands, the left operand determines the result type. For example,
+`./config + "/hosts"` gives a path, and `"source=" + ./config` gives a string
+with Nix store context. Method and function application bind first, then `++`,
+then `+`, then comparisons. Parenthesize nested comparisons.
+
+The operator methods can also serve as callbacks. `[20, 21]:map(1:add)` gives
+`[21, 22]`, and `kinds:filter("regular":equal)` keeps regular files.
+`:different(other)` uses the same comparison as `!=`.
+
+```yax
+let
+  files = ./scripts:readDir();
+in files:keys():filter(name => files.${name} == "regular"):map(name => "bin/" + name)
+```
 
 For example, `hosts:filter(h => h.enabled):map(h => h.name)` checks the
 predicate and carries the host type into both callbacks. Attribute-set

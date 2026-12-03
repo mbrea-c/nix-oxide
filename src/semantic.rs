@@ -29,7 +29,11 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 } else {
                     env.get(name.as_str())
                         .copied()
-                        .unwrap_or(NameRole::Variable)
+                        .unwrap_or(if name == "null" {
+                            NameRole::Keyword
+                        } else {
+                            NameRole::Variable
+                        })
                 };
             }
         }
@@ -135,7 +139,7 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 resolve(value, env, roles, false);
             }
         }
-        Form::Add(a, b) | Form::ComputedSelect(a, b) => {
+        Form::Binary(_, a, b) | Form::ComputedSelect(a, b) => {
             resolve(a, env, roles, false);
             resolve(b, env, roles, false);
         }
@@ -205,7 +209,19 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
         Kind::Symbol
             if matches!(
                 t.text,
-                "${" | "=" | "=>" | "->" | "+" | "&" | "::" | "@" | "?" | "..." | ".."
+                "${" | "="
+                    | "=>"
+                    | "->"
+                    | "+"
+                    | "++"
+                    | "=="
+                    | "!="
+                    | "&"
+                    | "::"
+                    | "@"
+                    | "?"
+                    | "..."
+                    | ".."
             ) =>
         {
             "operator"

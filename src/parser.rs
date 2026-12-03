@@ -246,6 +246,9 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                 || remaining.starts_with("=>")
                 || remaining.starts_with("->")
                 || remaining.starts_with("::")
+                || remaining.starts_with("++")
+                || remaining.starts_with("==")
+                || remaining.starts_with("!=")
             {
                 pos += 1;
                 Kind::Symbol
@@ -283,7 +286,9 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
 pub const KEYWORDS: &[&str] = &[
     "type", "let", "in", "if", "then", "else", "true", "false", "as", "import", "enum", "match",
 ];
-pub const BUILTIN_TYPES: &[&str] = &["Bool", "Int", "Float", "String", "Path", "List", "Dyn"];
+pub const BUILTIN_TYPES: &[&str] = &[
+    "Bool", "Int", "Float", "String", "Path", "List", "Attrs", "Dyn",
+];
 
 fn decode(t: &Token) -> Result<String> {
     let raw = t
@@ -868,12 +873,17 @@ impl<'a> Parser<'a, '_> {
                 }
             }
             TypeForm::OpenRecord(fields)
-        } else if self.cur().text == "List" {
+        } else if matches!(self.cur().text, "List" | "Attrs") {
+            let attrs = self.cur().text == "Attrs";
             self.name(NameRole::Type)?;
             self.expect("<")?;
             let t = self.annotation(context)?;
             self.expect(">")?;
-            TypeForm::List(Box::new(t))
+            if attrs {
+                TypeForm::Attrs(Box::new(t))
+            } else {
+                TypeForm::List(Box::new(t))
+            }
         } else {
             let key = self.named_key(NameRole::Type)?;
             let args = self.type_arguments(if context == TypeContext::Contract {
@@ -920,15 +930,37 @@ impl<'a> Parser<'a, '_> {
         Ok(arg)
     }
     fn expression(&mut self, constructor: bool) -> Result<Expr> {
-        let mut e = self.postfix(constructor)?;
-        while self.take("+") {
-            let r = self.postfix(constructor)?;
-            e = Expr {
-                span: e.span.start..r.span.end,
-                form: Form::Add(Box::new(e), Box::new(r)),
+        self.binary(constructor, 0)
+    }
+    fn binary(&mut self, constructor: bool, min_precedence: u8) -> Result<Expr> {
+        let mut left = self.postfix(constructor)?;
+        let mut compared = false;
+        loop {
+            let (op, precedence) = match self.cur().text {
+                "==" => (BinaryOp::Equal, 1),
+                "!=" => (BinaryOp::NotEqual, 1),
+                "+" => (BinaryOp::Add, 2),
+                "++" => (BinaryOp::Append, 3),
+                _ => break,
+            };
+            if precedence < min_precedence {
+                break;
+            }
+            if precedence == 1 && compared {
+                return Err(Error::at(
+                    self.cur().span.clone(),
+                    "parenthesize chained comparisons",
+                ));
+            }
+            self.bump();
+            let right = self.binary(constructor, precedence + u8::from(op != BinaryOp::Append))?;
+            compared = precedence == 1;
+            left = Expr {
+                span: left.span.start..right.span.end,
+                form: Form::Binary(op, Box::new(left), Box::new(right)),
             };
         }
-        Ok(e)
+        Ok(left)
     }
     fn postfix(&mut self, constructor: bool) -> Result<Expr> {
         let mut e = self.atom(constructor)?;

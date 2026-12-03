@@ -129,6 +129,103 @@ fn float_literals_addition_and_foreign_contracts() {
 }
 
 #[test]
+fn native_operators_preserve_types_precedence_and_nix_path_context() {
+    let w = Workspace::new();
+    w.write("asset.txt", "asset");
+    w.write(
+        "entry.yax",
+        r#"{
+        same: []++[1]++[2]==[1,2],
+        unequal: "a"+"b"!="a",
+        add: [1,2]:map(10:add),
+        fractional: 2:add(0.5),
+        path: ./asset.txt + ".bak",
+        store: "asset=" + ./asset.txt,
+        append: [1]:append([2]),
+        filter: [1,2,1]:filter(1:equal),
+        dynamic: (a,b) => a ++ b,
+        empty: ([] ++ [41]):map(x => x + 1),
+    }"#,
+    );
+    ok(w.cli(&["fmt", "entry.yax"]));
+    let formatted = w.read("entry.yax");
+    assert!(
+        formatted.contains("[] ++ [1] ++ [2] == [1, 2]"),
+        "{formatted}"
+    );
+    ok(w.cli(&["fmt", "--check", "entry.yax"]));
+    ok(w.cli(&["compile", "entry.yax"]));
+    assert_eq!(w.eval("let v = import ./entry.nix; in [v.same v.unequal v.add v.fractional (builtins.typeOf v.path) (builtins.hasContext v.store) v.append v.filter (v.dynamic [0] [3]) v.empty]"),
+        json!([true,true,[11,12],2.5,"path",true,[1,2],[1,1],[0,3],[42]]));
+    for (source, msg) in [
+        ("[1] ++ [false]", "incompatible types"),
+        ("[1] ++ 2", "expected a list"),
+        ("[1]:append([false])", "expected List<Int>"),
+        ("2:add(false)", "no overload"),
+        ("1 == 2 != false", "parenthesize"),
+        ("false + true", "cannot add"),
+        (r#""hi" + 2"#, "expected Int or Float"),
+    ] {
+        w.write("bad.yax", source);
+        fails(w.cli(&["check", "bad.yax"]), msg);
+    }
+}
+
+#[test]
+fn filesystem_json_and_dictionary_methods_preserve_value_types() {
+    let w = Workspace::new();
+    w.write("data/file.json", r#"{"n":42}"#);
+    w.write(
+        "entry.yax",
+        r#"let
+        file = ./data/file.json;
+        entries = [{name: "a", value: 1}, {name: "a", value: 2}]:toAttrs();
+        grow = (attrs: Attrs<Int>) => attrs:mapAttrs((name, n) => n + 1);
+    in {
+        kind: ./data:readDir().${file:baseNameOf()},
+        value: file:readFile():fromJSON().n,
+        rendered: entries:toJSON(),
+        replaced: "a-b":replaceStrings(["-"], ["+"]),
+        count: grow(entries).a,
+        first: entries:values(),
+        text: 42:toString(),
+        nil: null,
+        shadow: let null = 4; in null,
+        dynamic: x => x:baseNameOf(),
+        bound: file:readFile,
+        unbound: file::readFile,
+        checked: attrs: Attrs<Int> => attrs,
+    }"#,
+    );
+    ok(w.cli(&["compile", "entry.yax"]));
+    assert_eq!(w.eval(r#"let v = import ./entry.nix; in [v.kind v.value v.rendered v.replaced v.count v.first v.text v.nil v.shadow (v.dynamic "a/b") (v.bound null) (v.unbound ./data/file.json null)]"#),
+        json!(["regular",42,"{\"a\":1}","a+b",2,[1],"42",null,4,"b","{\"n\":42}","{\"n\":42}"]));
+    assert_eq!(
+        w.eval(r#"((import ./entry.nix).checked { a = 1; bad = false; }).a"#),
+        json!(1)
+    );
+    fails(
+        w.nix("((import ./entry.nix).checked { bad = false; }).bad"),
+        "expected Int",
+    );
+    for (source, msg) in [
+        ("[1]:toAttrs()", "toAttrs expects"),
+        ("[{name: 2, value: false}]:toAttrs()", "toAttrs expects"),
+        ("./data:readDir().a as Int", "expected Int, found String"),
+        (
+            "[{name: \"a\", value: 2}]:toAttrs().a as Bool",
+            "expected Bool, found Int",
+        ),
+        ("false:readFile()", "method"),
+        ("(x => x):toJSON()", "method"),
+        (r#""data":replaceStrings([1], [])"#, "List<String>"),
+    ] {
+        w.write("bad.yax", source);
+        fails(w.cli(&["check", "bad.yax"]), msg);
+    }
+}
+
+#[test]
 fn computed_selections_parse_format_check_and_evaluate() {
     let w = Workspace::new();
     let source = r#"let lookup = (den, system: String, host: String) => den.hosts.${system}.${host};

@@ -45,7 +45,7 @@ pub(super) fn equivalent(a: &Type, b: &Type) -> bool {
         (Type::View(_, a), Type::View(_, b)) | (Type::Contract(_, a), Type::Contract(_, b)) => {
             equivalent(a, b)
         }
-        (Type::List(a), Type::List(b)) => equivalent(a, b),
+        (Type::Attrs(a), Type::Attrs(b)) | (Type::List(a), Type::List(b)) => equivalent(a, b),
         (Type::Record(a) | Type::OpenRecord(a), Type::Record(b) | Type::OpenRecord(b)) => {
             a.len() == b.len()
                 && a.iter()
@@ -124,6 +124,7 @@ fn free(ty: &Type, names: &mut BTreeSet<String>) {
         | Type::View(_, t)
         | Type::Object(_, t)
         | Type::Contract(_, t)
+        | Type::Attrs(t)
         | Type::List(t) => free(t, names),
         Type::Record(fs) | Type::OpenRecord(fs) | Type::Pattern { fields: fs, .. } => {
             for t in fs.values() {
@@ -210,6 +211,7 @@ fn replace(ty: &Type, vars: &Types, template: Option<&Type>) -> Type {
         Type::Object(id, t) => Type::Object(id.clone(), Box::new(sub(t))),
         Type::View(id, t) => Type::View(id.clone(), Box::new(sub(t))),
         Type::List(t) => Type::List(Box::new(sub(t))),
+        Type::Attrs(t) => Type::Attrs(Box::new(sub(t))),
         Type::Record(fs) => Type::Record(fields(fs)),
         Type::OpenRecord(fs) => Type::OpenRecord(fields(fs)),
         Type::Pattern {
@@ -359,7 +361,12 @@ fn infer_inner(
                 }
             }
         }
-        (Type::List(a), Type::List(b)) => nested(a, b)?,
+        (Type::Attrs(item), Type::Record(fields)) => {
+            for v in fields.values() {
+                nested(item, v)?;
+            }
+        }
+        (Type::Attrs(a), Type::Attrs(b)) | (Type::List(a), Type::List(b)) => nested(a, b)?,
         (Type::Function(a, b), Type::Function(c, d)) => {
             nested(a, c)?;
             nested(b, d)?;
@@ -383,6 +390,13 @@ impl Checker<'_> {
             _ => None,
         };
         let mut arg = self.expr_expected(x, env, domain)?;
+        if let Some(Type::Function(input, _)) = domain
+            && matches!(arg.ty, Type::Overload(_))
+            && !matches!(input.as_ref(), Type::Param(_) | Type::Bound(..))
+        {
+            let result = call_result(&arg.ty, input, &x.span, &x.span)?;
+            arg.ty = function(*input.clone(), result);
+        }
         if let Some(expected @ Type::Function(..)) = domain
             && let Type::Poly(ps, body) = &arg.ty
         {

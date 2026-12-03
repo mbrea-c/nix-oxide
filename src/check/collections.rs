@@ -4,25 +4,95 @@ fn list(item: Type) -> Type {
     Type::List(Box::new(item))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receiver {
+    Any,
+    Additive,
+    List,
+    Attrs,
+    String,
+    PathLike,
+    Stringable,
+    Json,
+}
+
+impl Receiver {
+    fn accepts(self, ty: &Type) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Additive => addition_cases(ty).is_some(),
+            Self::List => matches!(ty, Type::List(_)),
+            Self::Attrs => matches!(ty, Type::Record(_) | Type::Attrs(_)),
+            Self::String => *ty == Type::String,
+            Self::PathLike => matches!(ty, Type::String | Type::Path),
+            Self::Stringable => {
+                matches!(
+                    ty,
+                    Type::Unit | Type::Int | Type::Float | Type::Bool | Type::List(_)
+                ) || interpolatable(ty)
+            }
+            Self::Json => matches!(
+                ty,
+                Type::Unit
+                    | Type::Bool
+                    | Type::Int
+                    | Type::Float
+                    | Type::String
+                    | Type::Path
+                    | Type::List(_)
+                    | Type::Record(_)
+                    | Type::Attrs(_)
+            ),
+        }
+    }
+
+    fn nix_test(self) -> &'static str {
+        match self {
+            Self::Any => "true",
+            Self::Additive => {
+                "(builtins.isInt obj || builtins.isFloat obj || builtins.isString obj || builtins.isPath obj)"
+            }
+            Self::List => "builtins.isList obj",
+            Self::Attrs => "builtins.isAttrs obj",
+            Self::String => "builtins.isString obj",
+            Self::PathLike => "(builtins.isString obj || builtins.isPath obj)",
+            Self::Stringable => {
+                "(!builtins.isFunction obj && (!builtins.isAttrs obj || obj ? outPath || obj ? __toString))"
+            }
+            Self::Json => "(!builtins.isFunction obj)",
+        }
+    }
+}
+
 struct Builtin {
-    receiver: &'static str,
+    receiver: Receiver,
     implementation: &'static str,
 }
 
 fn builtin(name: &str) -> Option<Builtin> {
+    use Receiver::*;
     let (receiver, implementation) = match name {
-        "map" => ("isList", "xs: f: builtins.map f xs"),
-        "filter" => ("isList", "xs: f: builtins.filter f xs"),
-        "any" => ("isList", "xs: f: builtins.any f xs"),
-        "all" => ("isList", "xs: f: builtins.all f xs"),
-        "length" => ("isList", "xs: _: builtins.length xs"),
-        "fold" => (
-            "isList",
-            "xs: initial: step: builtins.foldl' step initial xs",
-        ),
-        "keys" => ("isAttrs", "attrs: _: builtins.attrNames attrs"),
-        "values" => ("isAttrs", "attrs: _: builtins.attrValues attrs"),
-        "mapAttrs" => ("isAttrs", "attrs: f: builtins.mapAttrs f attrs"),
+        "add" => (Additive, "a: b: a + b"),
+        "append" => (List, "a: b: a ++ b"),
+        "equal" => (Any, "a: b: a == b"),
+        "different" => (Any, "a: b: a != b"),
+        "map" => (List, "xs: f: builtins.map f xs"),
+        "filter" => (List, "xs: f: builtins.filter f xs"),
+        "any" => (List, "xs: f: builtins.any f xs"),
+        "all" => (List, "xs: f: builtins.all f xs"),
+        "length" => (List, "xs: _: builtins.length xs"),
+        "fold" => (List, "xs: initial: step: builtins.foldl' step initial xs"),
+        "toAttrs" => (List, "xs: _: builtins.listToAttrs xs"),
+        "keys" => (Attrs, "attrs: _: builtins.attrNames attrs"),
+        "values" => (Attrs, "attrs: _: builtins.attrValues attrs"),
+        "mapAttrs" => (Attrs, "attrs: f: builtins.mapAttrs f attrs"),
+        "readFile" => (PathLike, "path: _: builtins.readFile path"),
+        "readDir" => (PathLike, "path: _: builtins.readDir path"),
+        "baseNameOf" => (PathLike, "path: _: builtins.baseNameOf path"),
+        "replaceStrings" => (String, "s: from: to: builtins.replaceStrings from to s"),
+        "fromJSON" => (String, "s: _: builtins.fromJSON s"),
+        "toString" => (Stringable, "x: _: builtins.toString x"),
+        "toJSON" => (Json, "x: _: builtins.toJSON x"),
         _ => return None,
     };
     Some(Builtin {
@@ -36,8 +106,8 @@ pub(crate) fn dynamic_method(receiver: &str, name: &str, access: MethodAccess) -
     let attr = quote(name);
     let method = if let Some(b) = builtin(name) {
         format!(
-            "if builtins.isAttrs obj && obj ? __methods.{attr} then obj.__methods.{attr} else if builtins.{} obj then ({}) else throw {}",
-            b.receiver,
+            "if builtins.isAttrs obj && obj ? __methods.{attr} then obj.__methods.{attr} else if {} then ({}) else throw {}",
+            b.receiver.nix_test(),
             b.implementation,
             quote(&format!("unknown method {name}"))
         )
@@ -64,11 +134,25 @@ pub(super) fn select(
         return Ok(None);
     };
     let result = Type::Param("U#builtin".into());
-    let bound = match receiver {
-        Type::Dyn => return Ok(Some((Type::Dyn, dynamic_method(code, name, access)))),
-        Type::List(t) if b.receiver == "isList" => {
+    if *receiver == Type::Dyn {
+        return Ok(Some((Type::Dyn, dynamic_method(code, name, access))));
+    }
+    if !b.receiver.accepts(receiver) {
+        return Ok(None);
+    }
+    if let Type::Record(fields) = receiver
+        && (matches!(fields.get("__methods"), Some(Type::Dyn))
+            || matches!(fields.get("__methods"),Some(Type::Record(ms)) if ms.contains_key(name)))
+    {
+        return Ok(None);
+    }
+    let bound = match (b.receiver, receiver) {
+        (Receiver::Any, _) => function(Type::Dyn, Type::Bool),
+        (Receiver::Additive, ty) => Type::Overload(addition_cases(ty).unwrap().into()),
+        (Receiver::List, Type::List(t)) => {
             let predicate = function(*t.clone(), Type::Bool);
             match name {
+                "append" => function(receiver.clone(), receiver.clone()),
                 "map" => function(function(*t.clone(), result.clone()), list(result)),
                 "filter" => function(predicate, receiver.clone()),
                 "any" | "all" => function(predicate, Type::Bool),
@@ -79,16 +163,36 @@ pub(super) fn select(
                         result,
                     ),
                 ),
+                "toAttrs" => {
+                    let entry = Type::Record(BTreeMap::from([
+                        ("name".into(), Type::String),
+                        ("value".into(), Type::Dyn),
+                    ]));
+                    if !accepts(&entry, t) {
+                        return Err(Error::at(
+                            key.span.clone(),
+                            format!(
+                                "toAttrs expects entries with name: String and value, found {t}"
+                            ),
+                        ));
+                    }
+                    let value = selected_field(t, Some("value"), &key.span)?;
+                    function(Type::Unit, Type::Attrs(Box::new(value)))
+                }
                 "length" => function(Type::Unit, Type::Int),
                 _ => unreachable!(),
             }
         }
-        Type::Record(fields) if b.receiver == "isAttrs" => {
-            if matches!(fields.get("__methods"), Some(Type::Dyn))
-                || matches!(fields.get("__methods"),Some(Type::Record(ms)) if ms.contains_key(name))
-            {
-                return Ok(None);
-            }
+        (Receiver::Attrs, Type::Attrs(item)) => match name {
+            "keys" => function(Type::Unit, list(Type::String)),
+            "values" => function(Type::Unit, list(*item.clone())),
+            "mapAttrs" => function(
+                function(Type::String, function(*item.clone(), result.clone())),
+                Type::Attrs(Box::new(result.clone())),
+            ),
+            _ => unreachable!(),
+        },
+        (Receiver::Attrs, Type::Record(fields)) => {
             let value = fields
                 .values()
                 .next()
@@ -111,7 +215,18 @@ pub(super) fn select(
                 _ => unreachable!(),
             }
         }
-        _ => return Ok(None),
+        (Receiver::String, _) if name == "replaceStrings" => function(
+            list(Type::String),
+            function(list(Type::String), Type::String),
+        ),
+        (Receiver::String, _) => function(Type::Unit, Type::Dyn),
+        (Receiver::PathLike, _) if name == "readDir" => {
+            function(Type::Unit, Type::Attrs(Box::new(Type::String)))
+        }
+        (Receiver::PathLike | Receiver::Stringable | Receiver::Json, _) => {
+            function(Type::Unit, Type::String)
+        }
+        _ => unreachable!(),
     };
     let (sig, nix) = if access == MethodAccess::Bound {
         (bound, format!("(({}) {code})", b.implementation))
@@ -128,8 +243,10 @@ pub(super) fn select(
     };
     // An open structural view can hide extra values and explicit methods.
     // Dispatch against the actual attrset and enforce the advertised contract.
-    let nix = if matches!(receiver, Type::Record(_)) {
+    let nix = if matches!(receiver, Type::Record(_) | Type::Attrs(_)) {
         guard(&dynamic_method(code, name, access), &sig, name)
+    } else if matches!(name, "append" | "add") {
+        guard(&nix, &sig, name)
     } else {
         nix
     };

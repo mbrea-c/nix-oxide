@@ -480,6 +480,7 @@ impl Checker<'_> {
                 Self::concrete_result(result, receiver),
             ),
             Type::List(item) => Type::List(Box::new(Self::concrete_result(item, receiver))),
+            Type::Attrs(item) => Type::Attrs(Box::new(Self::concrete_result(item, receiver))),
             Type::Poly(params, body) => {
                 generics::poly(params, Self::concrete_result(body, receiver))
             }
@@ -615,12 +616,17 @@ impl Checker<'_> {
                     Ok(format!("((f: argument: {body}) ({code}))"))
                 }
             }
-            Type::List(item) => {
+            Type::Attrs(item) | Type::List(item) => {
                 let val = self.convert_bounds("item", item, vars, span, incoming)?;
                 if val == "item" {
                     Ok(code.into())
                 } else {
-                    Ok(format!("(builtins.map (item: {val}) ({code}))"))
+                    let map = if matches!(ty, Type::Attrs(_)) {
+                        "builtins.mapAttrs (_: item:"
+                    } else {
+                        "builtins.map (item:"
+                    };
+                    Ok(format!("({map} {val}) ({code}))"))
                 }
             }
             Type::Record(fields) | Type::OpenRecord(fields) | Type::Pattern { fields, .. } => {
@@ -658,13 +664,26 @@ impl Checker<'_> {
         if &value.ty == expected {
             return Ok(value);
         }
-        if let (Type::List(actual), Type::List(want)) = (&value.ty, expected)
-            && actual != want
-        {
+        if let (Type::Record(fields), Type::Attrs(want)) = (&value.ty, expected) {
+            let wanted = fields.keys().map(|k| (k.clone(), *want.clone())).collect();
+            return self.adapt(value, Some(&Type::Record(wanted)), span);
+        }
+        let items = match (&value.ty, expected) {
+            (Type::List(actual), Type::List(want)) => Some((actual, want, false)),
+            (Type::Attrs(actual), Type::Attrs(want)) => Some((actual, want, true)),
+            _ => None,
+        };
+        if let Some((actual, want, attrs)) = items {
             let item = self.adapt(Value::new(*actual.clone(), "item".into()), Some(want), span)?;
             if item.nix != "item" || item.ty != **actual {
-                value.nix = format!("(builtins.map (item: {}) {})", item.nix, value.nix);
-                value.ty = Type::List(Box::new(item.ty));
+                if attrs {
+                    value.nix =
+                        format!("(builtins.mapAttrs (_: item: {}) {})", item.nix, value.nix);
+                    value.ty = Type::Attrs(Box::new(item.ty));
+                } else {
+                    value.nix = format!("(builtins.map (item: {}) {})", item.nix, value.nix);
+                    value.ty = Type::List(Box::new(item.ty));
+                }
             }
             return Ok(value);
         }

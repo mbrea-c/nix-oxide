@@ -367,7 +367,7 @@ fn break_rank(prev: &str, next: &crate::parser::Token<'_>) -> u8 {
         (",", _) => 2,
         ("(" | "[", _) => 3,
         ("=" | ":", _) => 4,
-        (_, "then" | "else" | "+" | "as") => 5,
+        (_, "then" | "else" | "+" | "++" | "==" | "!=" | "as") => 5,
         (_, "." | ":" | "::") => 6,
         (_, ";" | "," | ")" | "]" | ">" | "=>" | "(") => 9,
         _ => 8,
@@ -404,7 +404,20 @@ fn needs_space(prev: &str, cur: &str) -> bool {
     if cur == "(" {
         return matches!(
             prev,
-            "=" | ":" | "=>" | "in" | "let" | "then" | "else" | "if" | "match" | "," | "+" | "?"
+            "=" | ":"
+                | "=>"
+                | "in"
+                | "let"
+                | "then"
+                | "else"
+                | "if"
+                | "match"
+                | ","
+                | "+"
+                | "++"
+                | "=="
+                | "!="
+                | "?"
         );
     }
     true

@@ -63,9 +63,10 @@ impl Api {
                     scope(a, input);
                     scope(r, input);
                 }
-                Type::List(item) | Type::Template(_, _, item) | Type::Poly(_, item) => {
-                    scope(item, input)
-                }
+                Type::Attrs(item)
+                | Type::List(item)
+                | Type::Template(_, _, item)
+                | Type::Poly(_, item) => scope(item, input),
                 Type::Applied(schema, args) => {
                     scope(schema, input);
                     for arg in args {

@@ -143,6 +143,7 @@ fn resolve_scoped(
                 Type::OpenRecord(fields)
             }
         }
+        TypeForm::Attrs(t) => Type::Attrs(Box::new(recurse(t, cache, visiting)?)),
         TypeForm::List(t) => Type::List(Box::new(recurse(t, cache, visiting)?)),
         TypeForm::Record(fields) | TypeForm::OpenRecord(fields) => {
             let fields = fields
@@ -482,6 +483,10 @@ fn compare_inner(
         }
         (_, Type::Named(n)) => fits(expected, &Type::Record(n.fields())),
         (Type::Record(_), Type::Enum(e)) => fits(expected, &Type::Record(e.common_fields())),
+        (Type::Attrs(a), Type::Attrs(b)) => fits(a, b),
+        (Type::Attrs(t), Type::Record(fields)) => fields.values().all(|v| fits(t, v)),
+        (Type::Attrs(t), Type::OpenRecord(_)) => **t == Type::Dyn,
+        (Type::OpenRecord(fields) | Type::Record(fields), Type::Attrs(_)) => fields.is_empty(),
         (Type::OpenRecord(_), _) | (_, Type::OpenRecord(_)) => {
             fits(&shape(expected), &shape(actual))
         }
@@ -590,6 +595,9 @@ fn compare_inner(
             fits(x, &generics::substitute(y, &vars))
         }
         (Type::List(a), Type::List(b)) => fits(a, b),
+        (Type::Function(a, r), Type::Overload(cases)) => {
+            cases.iter().any(|(b, s)| fits(b, a) && fits(r, s))
+        }
         (Type::Function(a, r), Type::Function(b, s)) => fits(b, a) && fits(r, s),
         _ => actual == expected,
     }
@@ -625,6 +633,7 @@ fn selected_field(base: &Type, name: Option<&str>, span: &Span) -> Result<Type> 
     };
     match generics::shape(data).as_ref() {
         Type::Dyn => Ok(Type::Dyn),
+        Type::Attrs(item) => Ok(*item.clone()),
         Type::Record(fields) => match name {
             Some(k) => fields
                 .get(k)
@@ -652,6 +661,12 @@ fn expect(ty: &Type, v: &Value, span: &Span) -> Result<()> {
 
 fn call_result(fun: &Type, arg: &Type, fun_span: &Span, arg_span: &Span) -> Result<Type> {
     match fun {
+        Type::Overload(cases) => overload_result(cases, arg).ok_or_else(|| {
+            Error::at(
+                arg_span.clone(),
+                format!("no overload of {fun} accepts {arg}"),
+            )
+        }),
         Type::Function(t, r) if accepts(t, arg) => Ok(r.as_ref().clone()),
         Type::Function(t, _)
             if let Type::Object(expected, _) = t.as_ref()
@@ -672,6 +687,71 @@ fn call_result(fun: &Type, arg: &Type, fun_span: &Span, arg_span: &Span) -> Resu
         Type::Dyn => Ok(Type::Dyn),
         t => Err(Error::at(fun_span.clone(), format!("cannot call {t}"))),
     }
+}
+
+fn addition_cases(left: &Type) -> Option<[(Type, Type); 2]> {
+    use Type::{Float, Int, Path, String as Str};
+    match left {
+        Int => Some([(Int, Int), (Float, Float)]),
+        Float => Some([(Int, Float), (Float, Float)]),
+        Str | Path => Some([(Str, left.clone()), (Path, left.clone())]),
+        _ => None,
+    }
+}
+
+fn overload_result(cases: &[(Type, Type)], arg: &Type) -> Option<Type> {
+    let mut results = cases
+        .iter()
+        .filter(|(t, _)| accepts(t, arg))
+        .map(|(_, r)| r);
+    let first = results.next()?;
+    Some(if results.all(|r| r == first) {
+        first.clone()
+    } else {
+        Type::Dyn
+    })
+}
+
+fn addition(left: Value, right: Value, span: &Span, label: &str) -> Result<(Type, String)> {
+    use Type::{Dyn, Float, Int};
+    let ty = if left.ty == Dyn && right.ty == Float {
+        Float
+    } else if left.ty == Dyn && (right.ty == Dyn || addition_cases(&right.ty).is_some()) {
+        Dyn
+    } else if let Some(result) =
+        addition_cases(&left.ty).and_then(|cases| overload_result(&cases, &right.ty))
+    {
+        result
+    } else {
+        let msg = if matches!(left.ty, Int | Float) || matches!(right.ty, Int | Float) {
+            format!(
+                "expected Int or Float for numeric addition, found {} + {}",
+                left.ty, right.ty
+            )
+        } else {
+            format!("cannot add {} + {}", left.ty, right.ty)
+        };
+        return Err(Error::at(span.clone(), msg));
+    };
+    let operand = |v: &Value, other: &Type| {
+        if v.ty == Dyn && matches!(other, Int | Float) {
+            let msg = quote(&format!("{label}: expected Int or Float"));
+            format!(
+                "((v: if builtins.isInt v || builtins.isFloat v then v else throw {msg}) {})",
+                v.nix
+            )
+        } else {
+            v.nix.clone()
+        }
+    };
+    Ok((
+        ty,
+        format!(
+            "({} + {})",
+            operand(&left, &right.ty),
+            operand(&right, &left.ty)
+        ),
+    ))
 }
 
 fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
@@ -762,6 +842,13 @@ fn guard_in(
         Type::Bool => ("isBool", "v".into()),
         Type::String => ("isString", "v".into()),
         Type::Path => ("isPath", "v".into()),
+        Type::Attrs(item) => (
+            "isAttrs",
+            format!(
+                "builtins.mapAttrs (_: item: {}) v",
+                nested("item", item, &format!("{label}.*"))
+            ),
+        ),
         Type::List(item) => (
             "isList",
             format!(
@@ -813,6 +900,24 @@ fn guard_in(
                 "isAttrs",
                 format!("let tag = v.__tag or null; in {cases}throw {message}"),
             )
+        }
+        Type::Overload(cases) => {
+            let mut dispatch = format!(
+                "throw {}",
+                quote(&format!("{label}: expected an argument to {ty}"))
+            );
+            for (domain, result) in cases.iter().rev() {
+                let predicate = match domain {
+                    Type::Int => "isInt",
+                    Type::Float => "isFloat",
+                    Type::String => "isString",
+                    Type::Path => "isPath",
+                    _ => unreachable!("builtin overload domains are primitive"),
+                };
+                let checked = nested("(v arg)", result, label);
+                dispatch = format!("if builtins.{predicate} arg then {checked} else {dispatch}");
+            }
+            ("isFunction", format!("(arg: {dispatch})"))
         }
         Type::Function(arg, result) => {
             let argument = nested("arg", arg, &format!("{label} argument"));
@@ -918,7 +1023,7 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
             }
             names.extend(inner);
         }
-        ComputedSelect(a, b) | Call(a, b) | Add(a, b) => {
+        ComputedSelect(a, b) | Call(a, b) | Binary(_, a, b) => {
             free_variables(a, names);
             free_variables(b, names);
         }
@@ -1493,6 +1598,7 @@ impl<'a> Checker<'a> {
                     )?,
                 ),
             ),
+            Var(n) if n == "null" && !env.contains_key(n) => (Type::Unit, "null".into()),
             Var(n) => (
                 env.get(n)
                     .ok_or_else(|| Error::at(e.span.clone(), format!("unknown variable {n}")))?
@@ -1670,38 +1776,34 @@ impl<'a> Checker<'a> {
                     format!("(if {} then {} else {})", cond.nix, yes.nix, no.nix),
                 )
             }
-            Add(a, b) => {
-                let mut operand = |x: &Expr| -> Result<Value> {
-                    let v = self.expr(x, env)?;
-                    match v.ty {
-                        Type::Int | Type::Float => Ok(v),
-                        Type::Dyn => {
-                            let msg = quote(&format!(
-                                "{}: expected Int or Float",
-                                self.label(&x.span, "addition")
-                            ));
-                            Ok(Value::new(
-                                Type::Dyn,
-                                format!(
-                                    "((v: if builtins.isInt v || builtins.isFloat v then v else throw {msg}) {})",
-                                    v.nix
-                                ),
-                            ))
-                        }
-                        _ => Err(Error::at(
-                            x.span.clone(),
-                            format!("expected Int or Float, found {}", v.ty),
-                        )),
+            Binary(op, left, right) => {
+                let operand_type =
+                    expected.filter(|t| *op == BinaryOp::Append && matches!(t, Type::List(_)));
+                let lhs = self.expr_expected(left, env, operand_type)?;
+                let rhs = self.expr_expected(right, env, operand_type)?;
+                let code = format!("({} {} {})", lhs.nix, op.symbol(), rhs.nix);
+                match op {
+                    BinaryOp::Equal | BinaryOp::NotEqual => (Type::Bool, code),
+                    BinaryOp::Add => addition(lhs, rhs, &e.span, &self.label(&e.span, "addition"))?,
+                    BinaryOp::Append => {
+                        let item = |ty: &Type, expr: &Expr| match ty {
+                            Type::List(_) if matches!(&expr.form, Form::List(xs) if xs.is_empty()) => {
+                                Ok(None)
+                            }
+                            Type::List(t) => Ok(Some(*t.clone())),
+                            Type::Dyn => Ok(Some(Type::Dyn)),
+                            t => Err(Error::at(
+                                expr.span.clone(),
+                                format!("expected a list for ++, found {t}"),
+                            )),
+                        };
+                        let elem = match (item(&lhs.ty, left)?, item(&rhs.ty, right)?) {
+                            (Some(a), Some(b)) => join(&a, &b, &e.span)?,
+                            (a, b) => a.or(b).unwrap_or(Type::Dyn),
+                        };
+                        (Type::List(Box::new(elem)), code)
                     }
-                };
-                let a = operand(a)?;
-                let b = operand(b)?;
-                let ty = match (&a.ty, &b.ty) {
-                    (Type::Float, _) | (_, Type::Float) => Type::Float,
-                    (Type::Int, Type::Int) => Type::Int,
-                    _ => Type::Dyn,
-                };
-                (ty, format!("({} + {})", a.nix, b.nix))
+                }
             }
         };
         let value = self.adapt(Value::new(ty, nix), expected, &e.span)?;

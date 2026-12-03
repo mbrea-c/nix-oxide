@@ -637,3 +637,47 @@ Float literal and computed field in a string interpolation
                   (identifier)))
               (computed_key
                 (identifier)))))))))
+
+========================
+Dictionary types, list concatenation and comparison precedence
+========================
+
+type Counts = Attrs<Int>;
+{ same: [1] ++ [2] ++ [3] == [1, 2, 3], changed: "a" + "b" != "c" }
+
+---
+
+(source_file
+  (type_alias
+    (identifier)
+    (attrs_type
+      (type_name
+        (identifier))))
+  (attribute_set
+    (attribute
+      (attribute_path
+        (identifier))
+      (concatenation
+        (list
+          (integer))
+        (concatenation
+          (list
+            (integer))
+          (comparison
+            (list
+              (integer))
+            (list
+              (integer)
+              (integer)
+              (integer))))))
+    (attribute
+      (attribute_path
+        (identifier))
+      (addition
+        (string
+          (string_content))
+        (comparison
+          (string
+            (string_content))
+          (string
+            (string_content)))))))
