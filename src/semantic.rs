@@ -135,7 +135,7 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 resolve(value, env, roles, false);
             }
         }
-        Form::Add(a, b) => {
+        Form::Add(a, b) | Form::ComputedSelect(a, b) => {
             resolve(a, env, roles, false);
             resolve(b, env, roles, false);
         }
@@ -146,6 +146,7 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
         | Form::Cast(value, _) => resolve(value, env, roles, false),
         Form::Unit
         | Form::Int(_)
+        | Form::Float(_)
         | Form::String(_)
         | Form::Bool(_)
         | Form::Path(_)
@@ -198,13 +199,13 @@ fn category(t: &Token, role: Option<&NameRole>, prev: &str) -> Option<&'static s
         | Kind::StringContent
         | Kind::Path
         | Kind::Lookup => "string",
-        Kind::HoleStart | Kind::HoleEnd => "operator",
+        Kind::HoleStart | Kind::HoleEnd | Kind::KeyEnd => "operator",
         Kind::Number => "number",
         Kind::Comment => "comment",
         Kind::Symbol
             if matches!(
                 t.text,
-                "=" | "=>" | "->" | "+" | "&" | "::" | "@" | "?" | "..." | ".."
+                "${" | "=" | "=>" | "->" | "+" | "&" | "::" | "@" | "?" | "..." | ".."
             ) =>
         {
             "operator"

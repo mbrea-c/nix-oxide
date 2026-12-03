@@ -12,6 +12,21 @@ impl Value {
     }
 }
 
+pub(crate) fn nix_float(n: f64) -> String {
+    // The Nix lexer rejects subnormal literals, although its evaluator and
+    // JSON decoder can represent them. Keep ordinary literals readable.
+    let repr = format!("{n:?}");
+    if n.is_subnormal() {
+        return format!("(builtins.fromJSON {})", quote(&repr));
+    }
+    if let Some((mantissa, exponent)) = repr.split_once('e')
+        && !mantissa.contains('.')
+    {
+        return format!("({mantissa}.0e{exponent})");
+    }
+    format!("({repr})")
+}
+
 fn escaped_string(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('\n', "\\n")
@@ -396,6 +411,7 @@ fn resolve_name(
 ) -> Result<Type> {
     match name {
         "Int" => Ok(Type::Int),
+        "Float" => Ok(Type::Float),
         "Bool" => Ok(Type::Bool),
         "String" => Ok(Type::String),
         "Path" => Ok(Type::Path),
@@ -602,6 +618,27 @@ fn interpolation_type(ty: &Type, seen: &[&Type]) -> bool {
     }
 }
 
+fn selected_field(base: &Type, name: Option<&str>, span: &Span) -> Result<Type> {
+    let data = match base {
+        Type::Named(n) => &n.data,
+        other => other,
+    };
+    match generics::shape(data).as_ref() {
+        Type::Dyn => Ok(Type::Dyn),
+        Type::Record(fields) => match name {
+            Some(k) => fields
+                .get(k)
+                .cloned()
+                .ok_or_else(|| Error::at(span.clone(), format!("unknown field {k}"))),
+            None => Ok(Type::Dyn),
+        },
+        t => Err(Error::at(
+            span.clone(),
+            format!("cannot select {} on {t}", name.unwrap_or("an attribute")),
+        )),
+    }
+}
+
 fn expect(ty: &Type, v: &Value, span: &Span) -> Result<()> {
     if accepts(ty, &v.ty) {
         Ok(())
@@ -721,6 +758,7 @@ fn guard_in(
         Type::Dyn | Type::Receiver => return value.into(),
         Type::Unit => ("isNull", "v".into()),
         Type::Int => ("isInt", "v".into()),
+        Type::Float => ("isFloat", "v".into()),
         Type::Bool => ("isBool", "v".into()),
         Type::String => ("isString", "v".into()),
         Type::Path => ("isPath", "v".into()),
@@ -880,7 +918,7 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
             }
             names.extend(inner);
         }
-        Call(a, b) | Add(a, b) => {
+        ComputedSelect(a, b) | Call(a, b) | Add(a, b) => {
             free_variables(a, names);
             free_variables(b, names);
         }
@@ -940,7 +978,7 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
         Qualified(_, _, _, x) | Cast(x, _) | Select(x, _) | Method(x, _, _) => {
             free_variables(x, names)
         }
-        Unit | Int(_) | Bool(_) | String(_) | Path(_) | Import(_) => {}
+        Unit | Int(_) | Float(_) | Bool(_) | String(_) | Path(_) | Import(_) => {}
     }
 }
 
@@ -1412,6 +1450,7 @@ impl<'a> Checker<'a> {
                     format!("({n})")
                 },
             ),
+            Float(n) => (Type::Float, nix_float(*n)),
             Bool(b) => (Type::Bool, b.to_string()),
             String(s) => (Type::String, quote(s)),
             Template { indented, parts } => {
@@ -1591,26 +1630,24 @@ impl<'a> Checker<'a> {
                 )?
             }
             Call(f, x) => self.call(f, x, env, &e.span)?,
+            ComputedSelect(base, key) => {
+                let base = self.expr(base, env)?;
+                let value = self.expr(key, env)?;
+                expect(&Type::String, &value, &key.span)?;
+                let known = match &key.form {
+                    Form::String(k) => Some(k.as_str()),
+                    _ => None,
+                };
+                let ty = selected_field(&base.ty, known, &e.span)?;
+                (
+                    ty,
+                    format!("(builtins.getAttr ({}) ({}))", value.nix, base.nix),
+                )
+            }
             Select(base, key) => {
                 let k = &key.name;
                 let v = self.expr(base, env)?;
-                let data = match &v.ty {
-                    Type::Named(n) => &n.data,
-                    other => other,
-                };
-                let ty = match generics::shape(data).as_ref() {
-                    Type::Dyn => Type::Dyn,
-                    Type::Record(fields) => fields
-                        .get(k)
-                        .ok_or_else(|| Error::at(e.span.clone(), format!("unknown field {k}")))?
-                        .clone(),
-                    t => {
-                        return Err(Error::at(
-                            e.span.clone(),
-                            format!("cannot select {k} on {t}"),
-                        ));
-                    }
-                };
+                let ty = selected_field(&v.ty, Some(k), &e.span)?;
                 (self.report_type)(&key.span, &ty);
                 (ty, format!("({}).{}", v.nix, quote(k)))
             }
@@ -1634,17 +1671,37 @@ impl<'a> Checker<'a> {
                 )
             }
             Add(a, b) => {
-                let mut operands = Vec::new();
-                for x in [a, b] {
+                let mut operand = |x: &Expr| -> Result<Value> {
                     let v = self.expr(x, env)?;
-                    expect(&Type::Int, &v, &x.span)?;
-                    operands.push(if v.ty == Type::Dyn {
-                        guard(&v.nix, &Type::Int, &self.label(&x.span, "addition"))
-                    } else {
-                        v.nix
-                    });
-                }
-                (Type::Int, format!("({} + {})", operands[0], operands[1]))
+                    match v.ty {
+                        Type::Int | Type::Float => Ok(v),
+                        Type::Dyn => {
+                            let msg = quote(&format!(
+                                "{}: expected Int or Float",
+                                self.label(&x.span, "addition")
+                            ));
+                            Ok(Value::new(
+                                Type::Dyn,
+                                format!(
+                                    "((v: if builtins.isInt v || builtins.isFloat v then v else throw {msg}) {})",
+                                    v.nix
+                                ),
+                            ))
+                        }
+                        _ => Err(Error::at(
+                            x.span.clone(),
+                            format!("expected Int or Float, found {}", v.ty),
+                        )),
+                    }
+                };
+                let a = operand(a)?;
+                let b = operand(b)?;
+                let ty = match (&a.ty, &b.ty) {
+                    (Type::Float, _) | (_, Type::Float) => Type::Float,
+                    (Type::Int, Type::Int) => Type::Int,
+                    _ => Type::Dyn,
+                };
+                (ty, format!("({} + {})", a.nix, b.nix))
             }
         };
         let value = self.adapt(Value::new(ty, nix), expected, &e.span)?;

@@ -4,7 +4,7 @@ use crate::syntax::{Error, Result};
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Text { indented: bool },
-    Hole { braces: usize },
+    Hole { braces: usize, string: bool },
 }
 
 // Return the byte offset of the next delimiter. Skipping complete escape

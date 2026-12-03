@@ -52,6 +52,35 @@ struct Prepared {
     lock: Lock,
     publish: bool,
 }
+fn nix_target(graph: &Graph, id: &str) -> Option<String> {
+    let (owner, suffix) = graph.external_target(id)?;
+    Some(format!("{}{suffix}", fname(owner)))
+}
+
+fn followed_path(graph: &Graph, owner: &str, target: &str) -> Result<String> {
+    // Preserve a declared external alias, and translate only the package-owned
+    // prefix when the rest of the path belongs to Nix.
+    let mut prefix = target;
+    loop {
+        if let Some(id) = graph.aliases.get(prefix)
+            && let Some(canonical) = nix_target(graph, id)
+        {
+            let (parent, name) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+            let declared = graph
+                .nodes
+                .get(parent)
+                .is_some_and(|n| n.edges.contains_key(name));
+            let path = if declared { fname(prefix) } else { canonical };
+            return Ok(format!("{path}{}", &target[prefix.len()..]));
+        }
+        let Some((parent, _)) = prefix.rsplit_once('/') else {
+            break;
+        };
+        prefix = parent;
+    }
+    Err(format!("{owner}: unknown external flake input {target}"))
+}
+
 fn overrides(
     code: &mut String,
     graph: &Graph,
@@ -62,21 +91,8 @@ fn overrides(
     for (name, dep) in inputs {
         let key = format!("{prefix}.inputs.{}", quote(name));
         if let Some(target) = &dep.follows {
-            let local = owner
-                .rsplit_once('/')
-                .map(|(p, _)| edge(p, target))
-                .unwrap_or_else(|| target.clone());
-            let target = graph
-                .aliases
-                .get(target)
-                .or_else(|| graph.aliases.get(&local))
-                .ok_or_else(|| format!("{owner}: unknown followed input {target}"))?;
-            if graph.nodes.get(target).is_none_or(|n| n.flake.is_none()) {
-                return Err(format!(
-                    "{owner}: Nix follows must reference a flake input ({target})"
-                ));
-            }
-            code.push_str(&format!("{key}.follows = {};\n", quote(&fname(target))));
+            let path = followed_path(graph, owner, target)?;
+            code.push_str(&format!("{key}.follows = {};\n", quote(&path)));
         } else if let Some(url) = &dep.url {
             code.push_str(&format!("{key}.url = {};\n", quote(url)));
         }
@@ -104,7 +120,12 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
     let mut todo = vec![String::new()];
     while let Some(id) = todo.pop() {
         if reachable.insert(id.clone()) {
-            todo.extend(graph.nodes[&id].edges.values().cloned());
+            todo.extend(graph.nodes[&id].edges.values().map(|child| {
+                graph
+                    .external_target(child)
+                    .map_or(child.as_str(), |(owner, _)| owner)
+                    .to_owned()
+            }));
         }
     }
     for id in graph.order.iter().filter(|id| reachable.contains(*id)) {
@@ -157,8 +178,16 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
         };
         let mut args = format!("self = {me}; ");
         for (name, child) in &n.edges {
-            let provider = if graph.nodes[child].flake.is_some() {
-                format!("external.{}", quote(&fname(child)))
+            let provider = if let Some(path) = nix_target(&graph, child) {
+                let name = fname(&edge(id, name));
+                if name != path {
+                    wrapper.push_str(&format!(
+                        "inputs.{}.follows = {};\n",
+                        quote(&name),
+                        quote(&path)
+                    ));
+                }
+                format!("external.{}", quote(&name))
             } else {
                 let v = encoded(child);
                 format!("({v} // {{outPath=./yax-packages/{v};}})")
@@ -228,18 +257,21 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
         fs::write(&lockfile, json(&graph.lock.nix)?).map_err(ioerr)?;
     }
     let flake = format!("path:{}", tree.display());
-    let changed = graph
-        .nodes
+    let changed: BTreeSet<_> = graph
+        .aliases
         .iter()
-        .filter(|(id, n)| {
-            reachable.contains(*id)
-                && n.flake.is_some()
-                && refresh
-                    .iter()
-                    .any(|s| s == "*" || s == *id || id.starts_with(&format!("{s}/")))
+        .filter_map(|(alias, id)| {
+            let (owner, suffix) = graph.external_target(id)?;
+            // Updating an entire package refreshes its flake inputs using
+            // their upstream locks. Unlock a descendant only by explicit name.
+            let requested = refresh.iter().any(|name| {
+                name == alias
+                    || (suffix.is_empty()
+                        && (name == "*" || alias.starts_with(&format!("{name}/"))))
+            });
+            (reachable.contains(owner) && requested).then(|| format!("{}{suffix}", fname(owner)))
         })
-        .map(|(id, _)| fname(id))
-        .collect::<Vec<_>>();
+        .collect();
     if !changed.is_empty() && lockfile.exists() {
         cmd(nix()
             .args(["flake", "update", "--flake", &flake])

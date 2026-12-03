@@ -283,6 +283,62 @@ fn native_flake_inputs_honor_transitive_bindings_and_trusted_function_signatures
 }
 
 #[test]
+fn follows_descendants_of_external_flakes_without_repinning() {
+    let w = Workspace::new();
+    w.write("nested/leaf/flake.nix", "{ outputs = _: { value = 42; }; }");
+    w.write(
+        "nested/provider/flake.nix",
+        r#"{ inputs.leaf.url = "path:../leaf"; outputs = _: {}; }"#,
+    );
+    w.write(
+        "consumer/flake.nix",
+        r#"{ inputs.leaf.url = "path:../unused"; outputs = i: { inherit (i.leaf) value; }; }"#,
+    );
+    // The external provider lives inside a native input, so its published
+    // Nix input name is different from its Yax path.
+    w.write(
+        "nested/package.yax",
+        r#"{
+        inputs.origin: { kind: "flake", path: "./provider" },
+        inputs.inner.follows: "origin/leaf",
+        outputs: i => { value: i.inner.value, scale: x: Float => x + 0.5 },
+    }"#,
+    );
+    let root = r#"{
+        inputs.nested.path: { here: "./nested" }.${"here"},
+        inputs.alias.follows: "nested/origin/leaf",
+        inputs.consumer: { kind: "flake", path: "./consumer", inputs.leaf.follows: "alias" },
+        outputs: i => { values: [i.alias.value, i.consumer.value, i.nested.value], scale: i.nested.scale(1e0) },
+    }"#;
+    w.write("package.yax", root);
+    ok(w.cli(&["lock"]));
+    let lock: Value = serde_json::from_str(&w.read("yax.lock")).unwrap();
+    let root_inputs = &lock["nix"]["nodes"]["root"]["inputs"];
+    let path = root_inputs["alias"].as_array().unwrap();
+    assert_eq!(path[1], "leaf");
+    assert!(root_inputs.get(path[0].as_str().unwrap()).is_some());
+    assert_eq!(
+        lock["nix"]["nodes"][root_inputs["consumer"].as_str().unwrap()]["inputs"]["leaf"],
+        json!(["alias"])
+    );
+    ok(w.cli(&["update", "alias"]));
+    let reference = ok(w.cli(&["flake-ref"]));
+    assert_eq!(eval(&w.0, reference.trim(), "values"), json!([42, 42, 42]));
+    assert_eq!(eval(&w.0, reference.trim(), "scale"), json!(1.5));
+    w.write("package.yax", &root.replace("scale(1e0)", "scale(1)"));
+    fails(w.cli(&["check"]), "expected Float, found Int");
+    w.write(
+        "package.yax",
+        &root.replace("nested/origin/leaf", "nested/origin/absent"),
+    );
+    fails(w.cli(&["lock"]), "absent");
+    assert_eq!(
+        serde_json::from_str::<Value>(&w.read("yax.lock")).unwrap(),
+        lock
+    );
+}
+
+#[test]
 fn named_git_update_rechecks_uses_and_preserves_a_working_lock_on_failure() {
     let w = Workspace::new();
     let git = w.0.join("library");

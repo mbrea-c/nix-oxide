@@ -8,6 +8,14 @@ type Scope = BTreeMap<String, Vec<String>>;
 fn selection(expr: &Expr, scope: &Scope) -> Option<Vec<String>> {
     match &expr.form {
         Form::Var(n) => scope.get(n).cloned(),
+        Form::ComputedSelect(base, key) => {
+            let Form::String(name) = &key.form else {
+                return None;
+            };
+            let mut p = selection(base, scope)?;
+            p.push(name.clone());
+            Some(p)
+        }
         Form::Select(base, k) => {
             let mut p = selection(base, scope)?;
             p.push(k.name.clone());
@@ -119,7 +127,7 @@ fn uses(expr: &Expr, scope: &Scope, paths: &mut Paths) {
         | Form::Select(v, _)
         | Form::Cast(v, _)
         | Form::ImportLookup(v) => uses(v, scope, paths),
-        Form::Call(a, b) | Form::Add(a, b) => {
+        Form::ComputedSelect(a, b) | Form::Call(a, b) | Form::Add(a, b) => {
             uses(a, scope, paths);
             uses(b, scope, paths);
         }

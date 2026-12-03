@@ -603,5 +603,37 @@ Nix-style attribute assignment is a syntax error
 
 (source_file
   (attribute_set
-    (attribute_shorthand (identifier))
-    (ERROR (integer))))
+    (attribute_shorthand
+      (identifier))
+    (ERROR
+      (integer))))
+
+========================
+Float literal and computed field in a string interpolation
+========================
+
+{ amount: -1.25e-2, name: "${den.hosts.${system}.${host}}" }
+
+---
+
+(source_file
+  (attribute_set
+    (attribute
+      (attribute_path
+        (identifier))
+      (float))
+    (attribute
+      (attribute_path
+        (identifier))
+      (string
+        (string_content
+          (interpolation
+            (selection
+              (selection
+                (selection
+                  (identifier)
+                  (identifier))
+                (computed_key
+                  (identifier)))
+              (computed_key
+                (identifier)))))))))

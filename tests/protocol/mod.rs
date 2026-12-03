@@ -67,6 +67,44 @@ fn highlights(source: &str, reply: &Value, legend: &Value) -> Vec<(String, Strin
 }
 
 #[test]
+fn computed_key_and_float_have_editor_types_and_tokens() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("key.yax")).unwrap();
+    let source = r#"key: String => { value: 0.25 }.${key}"#;
+    let doc = json!({"uri":uri.as_str()});
+    let mut requests = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, source),
+        json!({"id":1,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}}),
+    ];
+    for (id, offset) in [
+        (2, source.find("0.25").unwrap()),
+        (3, source.rfind("key").unwrap()),
+    ] {
+        requests.push(json!({"id":id,"method":"textDocument/hover","params":{"textDocument":doc,"position":{"line":0,"character":offset}}}));
+    }
+    requests.extend(shutdown());
+    let frames = session(&w, requests);
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Float");
+    assert_eq!(
+        response(&frames, 3)["result"]["contents"]["value"],
+        "String"
+    );
+    let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"];
+    let tokens = highlights(source, response(&frames, 1), legend);
+    assert!(tokens.contains(&("0.25".into(), "number".into())));
+    assert!(tokens.contains(&("${".into(), "operator".into())));
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|(s, role)| s == "key" && role == "parameter")
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn invalid_record_assignment_points_at_the_equals_sign() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("fields.yax")).unwrap();

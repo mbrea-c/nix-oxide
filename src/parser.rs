@@ -14,6 +14,7 @@ pub enum Kind {
     StringEnd,
     HoleStart,
     HoleEnd,
+    KeyEnd,
     Path,
     Lookup,
     Symbol,
@@ -115,7 +116,10 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                     Kind::StringContent
                 } else if remaining.starts_with("${") {
                     pos += 1;
-                    modes.push(Mode::Hole { braces: 0 });
+                    modes.push(Mode::Hole {
+                        braces: 0,
+                        string: true,
+                    });
                     Kind::HoleStart
                 } else if !indented && matches!(c, b'\n' | b'\r') {
                     modes.pop();
@@ -125,9 +129,19 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                     modes.pop();
                     Kind::StringEnd
                 }
-            } else if c == b'}' && matches!(modes.last(), Some(Mode::Hole { braces: 0 })) {
-                modes.pop();
-                Kind::HoleEnd
+            } else if c == b'}' && matches!(modes.last(), Some(Mode::Hole { braces: 0, .. })) {
+                if matches!(modes.pop(), Some(Mode::Hole { string: true, .. })) {
+                    Kind::HoleEnd
+                } else {
+                    Kind::KeyEnd
+                }
+            } else if remaining.starts_with("${") {
+                pos += 1;
+                modes.push(Mode::Hole {
+                    braces: 0,
+                    string: false,
+                });
+                Kind::Symbol
             } else if remaining.starts_with("''") {
                 pos += 1;
                 modes.push(Mode::Text { indented: true });
@@ -188,6 +202,30 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                 while pos < bytes.len() && bytes[pos].is_ascii_digit() {
                     pos += 1
                 }
+                if bytes.get(pos) == Some(&b'.')
+                    && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)
+                {
+                    pos += 2;
+                    while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                        pos += 1;
+                    }
+                }
+                if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+                    pos += 1;
+                    if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+                        pos += 1;
+                    }
+                    let digits = pos;
+                    while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                        pos += 1;
+                    }
+                    if digits == pos {
+                        return Some(Err(Error::at(
+                            start..pos,
+                            "expected digits in float exponent",
+                        )));
+                    }
+                }
                 Kind::Number
             } else if c == b'"' {
                 let end = pos + text_len(&source[pos..], false);
@@ -212,7 +250,7 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                 pos += 1;
                 Kind::Symbol
             } else if b"{}()[]=.:,;<>+&?@".contains(&c) {
-                if let Some(Mode::Hole { braces }) = modes.last_mut() {
+                if let Some(Mode::Hole { braces, .. }) = modes.last_mut() {
                     match c {
                         b'{' => *braces += 1,
                         b'}' => *braces -= 1,
@@ -245,7 +283,7 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
 pub const KEYWORDS: &[&str] = &[
     "type", "let", "in", "if", "then", "else", "true", "false", "as", "import", "enum", "match",
 ];
-pub const BUILTIN_TYPES: &[&str] = &["Bool", "Int", "String", "Path", "List", "Dyn"];
+pub const BUILTIN_TYPES: &[&str] = &["Bool", "Int", "Float", "String", "Path", "List", "Dyn"];
 
 fn decode(t: &Token) -> Result<String> {
     let raw = t
@@ -287,14 +325,14 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
     let mut opens = Vec::new();
     let mut closes = vec![None; tokens.len()];
     for (i, t) in tokens.iter().enumerate() {
-        if t.kind != Kind::Symbol {
+        if !matches!(t.kind, Kind::Symbol | Kind::KeyEnd) {
             continue;
         }
         match t.text {
-            "(" | "{" => opens.push(i),
+            "(" | "{" | "${" => opens.push(i),
             ")" | "}" => {
                 if let Some(open) = opens.pop()
-                    && matches!((tokens[open].text, t.text), ("(", ")") | ("{", "}"))
+                    && matches!((tokens[open].text, t.text), ("(", ")") | ("{" | "${", "}"))
                 {
                     closes[open] = Some(i);
                 }
@@ -897,7 +935,13 @@ impl<'a> Parser<'a, '_> {
         loop {
             let start = e.span.start;
             let form = if self.take(".") {
-                Form::Select(Box::new(e), self.key()?)
+                if self.take("${") {
+                    let key = self.expr()?;
+                    self.expect("}")?;
+                    Form::ComputedSelect(Box::new(e), Box::new(key))
+                } else {
+                    Form::Select(Box::new(e), self.key()?)
+                }
             } else if matches!(self.cur().text, ":" | "::") {
                 let token = self.bump();
                 (self.mark)(token.span.start, NameRole::MethodOperator);
@@ -1388,11 +1432,22 @@ impl<'a> Parser<'a, '_> {
             match self.cur().kind {
                 Kind::Number => {
                     let t = self.bump();
-                    Form::Int(
-                        t.text
+                    if t.text.contains(['.', 'e', 'E']) {
+                        let n: f64 = t
+                            .text
                             .parse()
-                            .map_err(|_| Error::at(t.span, "integer out of range"))?,
-                    )
+                            .map_err(|_| Error::at(t.span.clone(), "invalid float"))?;
+                        if !n.is_finite() {
+                            return Err(Error::at(t.span, "float out of range"));
+                        }
+                        Form::Float(n)
+                    } else {
+                        Form::Int(
+                            t.text
+                                .parse()
+                                .map_err(|_| Error::at(t.span, "integer out of range"))?,
+                        )
+                    }
                 }
                 Kind::StringStart => self.template()?,
                 Kind::String => Form::String(decode(&self.bump())?),

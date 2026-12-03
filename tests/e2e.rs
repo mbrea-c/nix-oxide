@@ -104,6 +104,58 @@ fn conditional_and_dynamic_addition_preserve_types() {
 }
 
 #[test]
+fn float_literals_addition_and_foreign_contracts() {
+    let w = Workspace::new();
+    w.write(
+        "entry.yax",
+        r#"{
+        neg: -0.125, whole: 1e2, total: (x: Float => x + 2)(2.5),
+        tiny: 1e-310, add: (x, y) => x + y, accept: x: Float => x,
+    }"#,
+    );
+    ok(w.cli(&["compile", "entry.yax"]));
+    assert_eq!(w.eval("let v = import ./entry.nix; in [v.neg (builtins.typeOf v.whole) v.total (v.tiny > 0) (v.add 1 2.5)]"),
+               json!([-0.125, "float", 4.5, true, 3.5]));
+    fails(w.nix("(import ./entry.nix).accept 3"), "expected Float");
+    for (body, msg) in [
+        ("1e999", "float out of range"),
+        ("1.5e-", "expected digits"),
+        ("(x: Float => x)(1)", "expected Float, found Int"),
+        ("false + 1.2", "expected Int or Float"),
+    ] {
+        w.write("bad.yax", body);
+        fails(w.cli(&["check", "bad.yax"]), msg);
+    }
+}
+
+#[test]
+fn computed_selections_parse_format_check_and_evaluate() {
+    let w = Workspace::new();
+    let source = r#"let lookup = (den, system: String, host: String) => den.hosts.${system}.${host};
+        key = "ssh"; cfg = { hosts.dev.ssh: 22, "a.b": "ok" };
+        in { port: lookup(cfg, "dev", key), dotted: cfg.${"a.b"},
+             nested: "set ${cfg.${{ name: "a.b" }.name}}" }"#;
+    let fmt = |s: &str| ok(w.stdin(&["fmt", "--max-width", "40", "-"], s.as_bytes()));
+    let formatted = fmt(source);
+    assert_eq!(fmt(&formatted), formatted);
+    w.write("entry.yax", &formatted);
+    ok(w.cli(&["compile", "entry.yax"]));
+    assert_eq!(
+        w.eval("import ./entry.nix"),
+        json!({"port":22,"dotted":"ok","nested":"set ok"})
+    );
+    for (body, msg) in [
+        ("{a:1}.${42}", "expected String"),
+        ("{a:1}.${\"missing\"}", "unknown field missing"),
+        ("42.${\"x\"}", "cannot select"),
+        ("(key: Int => {a:1}.${key})", "expected String"),
+    ] {
+        w.write("bad.yax", body);
+        fails(w.cli(&["check", "bad.yax"]), msg);
+    }
+}
+
+#[test]
 fn explicit_record_fields_require_colons() {
     let w = Workspace::new();
     for source in [

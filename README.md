@@ -64,7 +64,7 @@ options: dyn Options => {
 }
 ```
 
-- **Types.** Use `Bool`, `Int` (signed 64-bit), `String`, `Path`, `Dyn`,
+- **Types.** Use `Bool`, `Int` (signed 64-bit), `Float` (64-bit floating point), `String`, `Path`, `Dyn`,
   `List<T>`, and structural records. A record annotation describes required
   fields and accepts extra fields. Declare named record shapes with `interface`.
   Use `type` to alias existing types, as in `type Port = Int;`,
@@ -72,7 +72,11 @@ options: dyn Options => {
   file-local and can refer to later declarations.
 - **Values.** Write fields as `field: value` and separate them with commas.
   `{ host }` is shorthand for `{ host: host }`. Records support dotted and
-  quoted keys. Use comma-separated lists, relative paths, integer addition,
+  quoted keys. Select a computed string key with `den.hosts.${system}.${hostName}`.
+  A literal string key retains the field’s declared type. A runtime key gives `Dyn`.
+  Float literals include `0.9`, `-1.25`, and `1e-3`. Adding an `Int` and a `Float`
+  produces a `Float`. A `Float` annotation requires a floating-point value.
+  Use comma-separated lists, relative paths,
   and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
 - **Strings.** `"hello ${name}"` interpolates an Yax expression. Double-quoted strings
   accept JSON escapes and `\${name}` produces literal `${name}`. Indented multiline
@@ -419,7 +423,9 @@ The resolver reports the paths of conflicting requirements.
 A root can bind a transitive dependency to one of its own inputs with
 `inputs.policy.inputs.helpers.follows: "helpers"`. Yax checks the signatures
 used by the policy against that replacement. Nix flake inputs also support
-nested `inputs` and `follows` declarations. A plain Nix consumer that
+nested `inputs` and `follows` declarations. For example,
+`inputs.fibrous.follows: "weave/fibrous"` uses the revision already selected
+by the external `weave` flake. The exported Nix lockfile records the follow path. A plain Nix consumer that
 substitutes another dependency after publication owns that substitution.
 
 ### Preparing and publishing

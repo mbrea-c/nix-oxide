@@ -1,6 +1,7 @@
 (comment) @comment
 (identifier) @variable
 (integer) @number
+(float) @number.float
 (boolean) @boolean
 (string) @string
 (escape_sequence) @string.escape
@@ -30,7 +31,7 @@
 (compact_type_parameters) @type
 (type_name) @type
 ((type_name) @type.builtin
-  (#any-of? @type.builtin "Bool" "Int" "String" "Path" "Dyn" "Self"))
+  (#any-of? @type.builtin "Bool" "Int" "Float" "String" "Path" "Dyn" "Self"))
 "List" @type.builtin
 
 (attribute_path (_) @property)
@@ -51,3 +52,4 @@
 (method_access name: (_) @function.method)
 (call function: (method_access name: (_) @function.method.call))
 (interpolation ["${" "}"] @punctuation.special)
+(computed_key ["${" "}"] @punctuation.special)

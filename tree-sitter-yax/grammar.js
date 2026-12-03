@@ -72,7 +72,7 @@ module.exports = grammar({
     intersection_type: $ => prec.left(seq($._type, '&', $._type)),
 
     _expression: $ => choice(
-      $.identifier, $.integer, $.boolean, $.string, $.path, $.lookup_path,
+      $.identifier, $.integer, $.float, $.boolean, $.string, $.path, $.lookup_path,
       $.parenthesized_expression, $.list, $.attribute_set, $.constructor,
       $.lambda, $.let_expression, $.if_expression, $.import_expression,
       $.qualified_call, $.specialization, $.call, $.selection, $.method_access, $.cast, $.addition, $.enum_constructor, $.match_expression,
@@ -122,11 +122,13 @@ module.exports = grammar({
     call: $ => prec.left(2, seq(field('function', $._expression), $.arguments)),
     specialization: $ => prec.left(2, seq($._expression, $.type_arguments)),
     arguments: $ => seq('(', optional(commaList($._expression)), ')'),
-    selection: $ => prec.left(2, seq(field('object', $._expression), '.', field('name', $._key))),
+    selection: $ => prec.left(2, seq(field('object', $._expression), '.', choice(field('name', $._key), $.computed_key))),
+    computed_key: $ => seq('${', $._expression, '}'),
     method_access: $ => prec.left(2, seq(field('object', $._expression), choice(':', '::'), field('name', $._key))),
     cast: $ => prec.left(2, seq($._expression, 'as', $._type)),
 
     identifier: _ => /[a-zA-Z_][a-zA-Z0-9_'-]*/,
+    float: _ => /-?[0-9]+(\.[0-9]+([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)/,
     integer: _ => /-?[0-9]+/,
     boolean: _ => choice('true', 'false'),
     string: $ => choice(

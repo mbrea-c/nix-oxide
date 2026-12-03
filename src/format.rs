@@ -123,7 +123,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         out.push_str(s);
         newline = false;
         match s {
-            "(" | "[" | "<" | "{" => {
+            "(" | "[" | "<" | "{" | "${" => {
                 groups.push((vertical, fields.contains(&t.span.start)));
                 if vertical {
                     indent += 1;
@@ -180,7 +180,7 @@ fn group_widths(
         let start = width;
         width += t.text.width();
         match t.text {
-            "(" | "[" | "{" | "<" => stack.push((i, start, hard_breaks, false)),
+            "(" | "[" | "{" | "<" | "${" => stack.push((i, start, hard_breaks, false)),
             "," => {
                 if let Some((_, _, _, comma)) = stack.last_mut() {
                     *comma = true;
@@ -271,7 +271,7 @@ fn wrap_tokens(code: &str, width: usize) -> Result<Vec<Token<'_>>> {
             break;
         }
         match t.text {
-            "[" | "{" if width >= 2 => opens.push(units.len()),
+            "[" | "{" | "${" if width >= 2 => opens.push(units.len()),
             "]" | "}" => {
                 if let Some(open) = opens.pop() {
                     units.truncate(open + 1);
@@ -383,7 +383,8 @@ fn start_line(out: &mut String, indent: usize) {
     }
 }
 fn space_between(prev: &Token, cur: &Token, selectors: &BTreeSet<usize>) -> bool {
-    !selectors.contains(&prev.span.start)
+    cur.kind != Kind::KeyEnd
+        && !selectors.contains(&prev.span.start)
         && !selectors.contains(&cur.span.start)
         && (needs_space(prev.text, cur.text) || (prev.kind == Kind::Path && cur.text == "."))
 }
@@ -396,7 +397,7 @@ fn needs_space(prev: &str, cur: &str) -> bool {
             cur,
             "@" | "." | "::" | "," | ";" | ":" | ")" | "]" | ">" | "<"
         )
-        || matches!(prev, "@" | "." | "::" | "(" | "[" | "<")
+        || matches!(prev, "@" | "." | "::" | "(" | "[" | "<" | "${")
     {
         return false;
     }

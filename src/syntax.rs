@@ -37,6 +37,7 @@ pub enum Type {
     Receiver,
     Unit,
     Int,
+    Float,
     Bool,
     String,
     Path,
@@ -353,6 +354,7 @@ pub enum Form {
     Specialize(Box<Expr>, Vec<Annotation>),
     Unit,
     Int(i64),
+    Float(f64),
     Bool(bool),
     String(String),
     Template {
@@ -372,6 +374,7 @@ pub enum Form {
     ImportLookup(Box<Expr>),
     Call(Box<Expr>, Box<Expr>),
     Select(Box<Expr>, AttributeKey),
+    ComputedSelect(Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, Annotation),
     Import(String),
     If(Box<Expr>, Box<Expr>, Box<Expr>),

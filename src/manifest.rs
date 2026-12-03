@@ -240,6 +240,7 @@ fn emit(
     let fail = |why: &str| format!("(throw {})", quote(&format!("{}: {why}", path.display())));
     match &e.form {
         Unit => "null".into(),
+        Float(n) => crate::check::nix_float(*n),
         Int(n) => format!("({n})"),
         Bool(b) => b.to_string(),
         String(s) => quote(s),
@@ -413,6 +414,7 @@ fn emit(
                 format!("(args: let {vars} in {body})")
             }
         }
+        ComputedSelect(v, k) => format!("(builtins.getAttr ({}) ({}))", sub(k), sub(v)),
         Select(v, k) => format!("({}).{}", sub(v), quote(&k.name)),
         Method(v, k, MethodAccess::Unbound) if matches!(&v.form, Var(name) if declarations.enums.contains(name)) =>
         {

@@ -96,6 +96,18 @@ fn edge(parent: &str, name: &str) -> String {
         format!("{parent}/{name}")
     }
 }
+fn qualify_follows(dep: &mut Dependency, owner: &str) -> Result<()> {
+    if let Some(path) = &mut dep.follows {
+        if path.split('/').any(|s| matches!(s, "" | "." | "..")) {
+            return Err(format!("invalid follows path {path}"));
+        }
+        *path = edge(owner, path);
+    }
+    for child in dep.inputs.values_mut() {
+        qualify_follows(child, owner)?;
+    }
+    Ok(())
+}
 fn encoded_name(name: &str) -> String {
     name.bytes().map(|b| format!("{b:02x}")).collect()
 }
@@ -163,6 +175,7 @@ impl Resolver<'_> {
                 return Err(format!("{key}: invalid input name {name}"));
             }
             let mut spec = dep.clone();
+            qualify_follows(&mut spec, key)?;
             if let Some(over) = overrides.inputs.get(name) {
                 if over.follows.is_some()
                     && dep.follows.is_none()
@@ -170,7 +183,7 @@ impl Resolver<'_> {
                 {
                     let original = format!("/required/{}/{}", encoded_name(key), name);
                     self.specs
-                        .insert(original.clone(), (root.clone(), dep.clone()));
+                        .insert(original.clone(), (root.clone(), spec.clone()));
                     originals.insert(name.clone(), original);
                 }
                 if over.follows.is_some()
@@ -223,11 +236,18 @@ impl Resolver<'_> {
             return Ok(id.clone());
         }
         if !self.specs.contains_key(key)
-            && let Some((p, _)) = key.rsplit_once('/')
+            && let Some((p, name)) = key.rsplit_once('/')
         {
-            self.resolve(p)?;
+            let parent = self.resolve(p)?;
             if let Some(id) = self.resolved.get(key) {
                 return Ok(id.clone());
+            }
+            // Nix owns the rest of the path once we enter an external
+            // flake. Its lock operation validates the descendant inputs.
+            if self.graph.external_target(&parent).is_some() {
+                let target = edge(&parent, name);
+                self.resolved.insert(key.into(), target.clone());
+                return Ok(target);
             }
         }
         if !self.active.insert(key.into()) {
@@ -321,6 +341,17 @@ impl Resolver<'_> {
     }
 }
 impl Graph {
+    // Only the external flake itself has a Yax graph node. Keep its
+    // descendant path intact for Nix, even if the owner is renamed on export.
+    fn external_target<'a>(&self, id: &'a str) -> Option<(&'a str, &'a str)> {
+        let mut prefix = id;
+        loop {
+            if let Some(node) = self.nodes.get(prefix) {
+                return node.flake.as_ref().map(|_| (prefix, &id[prefix.len()..]));
+            }
+            prefix = prefix.rsplit_once('/')?.0;
+        }
+    }
     pub fn load(root: &Path, buffers: &Buffers, refresh: Option<&[String]>) -> Result<Self> {
         let update = refresh.unwrap_or_default();
         let root = absolute(root);
@@ -352,7 +383,7 @@ impl Graph {
             };
             r.package("", root.clone(), &Dependency::default())?;
             for name in update {
-                if name != "*" && !r.specs.contains_key(name) {
+                if name != "*" && !r.specs.contains_key(name) && !r.resolved.contains_key(name) {
                     return Err(format!("unknown input {name}"));
                 }
             }
@@ -420,7 +451,6 @@ impl Graph {
                     .insert(name.clone(), apis[original].clone());
             }
             for (name, child) in &node.edges {
-                let dependency = &self.nodes[child];
                 let api = if let Some(public) = apis.get(child) {
                     public.clone()
                 } else {
@@ -430,7 +460,12 @@ impl Graph {
                         outputs: Type::Dyn,
                         requires: Default::default(),
                     };
-                    if let Some(decl) = dependency.flake.as_ref().and_then(|s| s.trusted.as_ref()) {
+                    if let Some(decl) = self
+                        .nodes
+                        .get(child)
+                        .and_then(|n| n.flake.as_ref())
+                        .and_then(|s| s.trusted.as_ref())
+                    {
                         let path = modules::source_path(
                             &node.root.join("package.yax"),
                             decl,
