@@ -71,7 +71,7 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
     let w = Workspace::new();
     let uri = Url::from_file_path(w.0.join("colors.yax")).unwrap();
     let doc = json!({"uri":uri.as_str()});
-    let source = "interface Opt { if: Int; }\r\nlet f = (x: Opt) => x.if + 1;\r\nin { \"🦊\" = f({ if = 2; }); file = import ./old.nix; } # 尾";
+    let source = "interface Opt { if: Int; }\r\nlet f = (x: dyn Opt) => x.if + 1;\r\nin { \"🦊\" = f({ if = 2; }); file = import ./old.nix; } # 尾";
     let broken = "🦊 \"unfinished\r\n# still highlighted\r\ntrue";
     let tokens = |id| json!({"id":id,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}});
     let mut requests = vec![
@@ -99,6 +99,7 @@ fn semantic_tokens_follow_syntax_scope_and_unsaved_edits() {
         ("f", "function"),
         ("=", "operator"),
         ("x", "parameter"),
+        ("dyn", "keyword"),
         ("Opt", "type"),
         ("=>", "operator"),
         ("x", "parameter"),
@@ -159,7 +160,8 @@ fn grouped_parameters_accept_arbitrary_line_breaks_in_the_editor() {
 fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
     let w = Workspace::new();
     let manifest = r#"{inputs.policy.path="./policy";outputs={policy,...}=>{port=policy.lib.ssh({port=22;});};}"#;
-    let provider = "interface Options { port: Int; } { outputs=i=>{lib.ssh=o: Options=>o.port;}; }";
+    let provider =
+        "interface Options { port: Int; } { outputs=i=>{lib.ssh=o: dyn Options=>o.port;}; }";
     w.write("package.yax", manifest);
     w.write("policy/package.yax", provider);
     let root = Url::from_file_path(w.0.join("package.yax")).unwrap();
@@ -175,7 +177,7 @@ fn native_input_hover_and_diagnostics_follow_unsaved_provider_signatures() {
     let hover = response(&frames, 1)["result"]["contents"]["value"]
         .as_str()
         .unwrap();
-    assert_eq!(hover, "({ port: Int }) -> Int");
+    assert_eq!(hover, "(dyn Options) -> Int");
     let error = frames
         .iter()
         .filter(|f| f["params"]["uri"] == root.as_str())
@@ -529,4 +531,64 @@ fn enum_patterns_expose_types_and_semantic_tokens() {
         assert!(tokens.iter().any(|(text, ty)| text == word && ty == kind));
     }
     assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Int");
+}
+#[test]
+fn generic_method_hover_and_tokens_follow_callback_types() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("palette.yax")).unwrap();
+    let src = "interface Box<T> { item:T }\nlet id=<U>(x:U)=>x; in [Box<Int>{item:7}]:map(box=>id(box.item))";
+    let doc = json!({"uri":uri.as_str()});
+    let col = src.lines().nth(1).unwrap().find("box=>").unwrap();
+    let mut req = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, src),
+        json!({"id":1,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":doc,"position":{"line":1,"character":col}}}),
+    ];
+    req.extend(shutdown());
+    let frames = session(&w, req);
+    let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"];
+    let tokens = highlights(src, response(&frames, 1), legend);
+    for (word, role) in [
+        ("T", "type"),
+        ("U", "type"),
+        ("map", "function"),
+        ("box", "parameter"),
+    ] {
+        assert!(tokens.contains(&(word.into(), role.into())));
+    }
+    assert_eq!(
+        response(&frames, 2)["result"]["contents"]["value"],
+        "Box<Int>"
+    );
+}
+
+#[test]
+fn nominal_method_hover_and_qualified_semantic_tokens() {
+    let w = Workspace::new();
+    let uri = Url::from_file_path(w.0.join("backend.yax")).unwrap();
+    let src = "interface Backend {f(self):Int}\nstruct Host {n:Int}\nimpl Backend for Host {f(self):Int=self.n}\nlet h=Host{n:42}; in Backend::f(h)";
+    let doc = json!({"uri":uri.as_str()});
+    let mut req = vec![
+        json!({"id":0,"method":"initialize"}),
+        open(&uri, src),
+        json!({"id":1,"method":"textDocument/semanticTokens/full","params":{"textDocument":doc}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":doc,"position":{"line":2,"character":src.lines().nth(2).unwrap().find("self.n").unwrap()}}}),
+    ];
+    req.extend(shutdown());
+    let frames = session(&w, req);
+    let legend = &response(&frames, 0)["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"];
+    let tokens = highlights(src, response(&frames, 1), legend);
+    for (word, kind) in [
+        ("struct", "keyword"),
+        ("impl", "keyword"),
+        ("for", "keyword"),
+        ("Host", "type"),
+        ("f", "function"),
+    ] {
+        assert!(tokens.contains(&(word.into(), kind.into())));
+    }
+    assert_eq!(response(&frames, 2)["result"]["contents"]["value"], "Host");
 }

@@ -31,7 +31,7 @@ fn fleet(w: &Workspace) {
     );
     w.write(
         "policy/ssh.yax",
-        "import type { Options } from pkg::contracts::ssh; opt: Options => opt.port",
+        "import type { Options } from pkg::contracts::ssh; opt: dyn Options => opt.port",
     );
     w.write("package.yax",r#"{inputs.policy.path="./policy"; export.flake=true; outputs={policy,...}=>{value=policy.lib.ssh({port=22;});};}"#);
 }
@@ -270,7 +270,7 @@ fn native_flake_inputs_honor_transitive_bindings_and_trusted_function_signatures
     );
     w.write(
         "inventory-types.yax",
-        "interface Library { add: Int -> Int; } pub interface Outputs { lib: Library; }",
+        "interface Library { add: Int -> Int; } pub interface Outputs { lib: dyn Library; }",
     );
     let root = r#"{inputs.inventory={kind="flake";url="path:./inventory";trusted="./inventory-types.yax";inputs.source.follows="shared";};inputs.shared={kind="flake";url="path:./new";};outputs={inventory,...}=>{n=inventory.lib.add(40);};}"#;
     w.write("package.yax", root);
@@ -331,7 +331,7 @@ fn imported_interfaces_keep_structural_methods_and_public_reexports() {
     w.write("policy/contracts.yax","pub interface Port { base: Int; at(self, n: Int): Int = self.base + n; }\n{ make = n: Int => Port { base = n; }; }");
     w.write("policy/package.yax","mod contracts; pub import type { Port } from pkg::contracts; {outputs=i=>{make=(import ./contracts.yax).make;};}");
     w.write("package.yax",r#"import type { Port } from input::policy;
-        {inputs.policy.path="./policy";outputs=i=>let h=i.policy.make(40) as Port; in {n=h:at(2);};}"#);
+        {inputs.policy.path="./policy";outputs=i=>let h=i.policy.make(40) as dyn Port; in {n=h:at(2);};}"#);
     ok(w.cli(&["lock"]));
     let r = ok(w.cli(&["flake-ref"]));
     assert_eq!(eval(&w.0, r.trim(), "n"), json!(42));
@@ -341,4 +341,88 @@ fn imported_interfaces_keep_structural_methods_and_public_reexports() {
             .replace("from input::policy;", "from input::policy::contracts;"),
     );
     fails(w.cli(&["check"]), "unknown public module");
+}
+#[test]
+fn generic_interfaces_and_values_cross_a_package_boundary() {
+    let w = Workspace::new();
+    w.write(
+        "lib/package.yax",
+        r#"pub mod types; {outputs=i=>{id:<T>(x:T)=>x}}"#,
+    );
+    w.write(
+        "lib/types.yax",
+        "pub interface Theme<T> { light:T, dark:T }",
+    );
+    let root = r#"import type { Theme } from input::lib::types;
+        { inputs.lib.path:"./lib", outputs=i=>{
+          theme:i.lib.id(Theme<Int>{light:7,dark:4}).dark,
+          label:i.lib.id("ok"),
+        } }"#;
+    w.write("package.yax", root);
+    ok(w.cli(&["lock"]));
+    let reference = ok(w.cli(&["flake-ref"]));
+    assert_eq!(eval(&w.0, reference.trim(), "theme"), json!(4));
+    assert_eq!(eval(&w.0, reference.trim(), "label"), json!("ok"));
+    w.write("package.yax", &root.replace("dark:4", "dark:false"));
+    fails(w.cli(&["check"]), "expected");
+}
+#[test]
+fn dependency_discovery_uses_generic_defaults_and_collection_methods() {
+    let w = Workspace::new();
+    w.write("lib/package.yax", "{ outputs=i=>{answer:42} }");
+    w.write(
+        "package.yax",
+        r#"
+        interface Location<T> { value:T, path<U>(self,f:T -> U):U=f(self.value) }
+        interface Local extends Location<String> {}
+        let identity=<T>(x:T)=>x; entry=Local { value:"./lib" };
+        in { inputs.lib.path: [entry:path(identity)]:fold("",(acc,path)=>path),
+             outputs=i=>{answer:i.lib.answer} }
+    "#,
+    );
+    ok(w.cli(&["lock"]));
+    let reference = ok(w.cli(&["flake-ref"]));
+    assert_eq!(eval(&w.0, reference.trim(), "answer"), json!(42));
+}
+
+#[test]
+fn published_nominal_types_link_implementations_from_the_owning_package() {
+    let w = Workspace::new();
+    w.write(
+        "lib/package.yax",
+        "pub mod api; mod methods; {outputs=i=>{}}",
+    );
+    w.write(
+        "lib/api.yax",
+        "pub struct Host {name:String} pub interface Backend { endpoint(self):String, address(self):String=self:endpoint() }",
+    );
+    w.write("lib/methods.yax","import type {Host, Backend} from pkg::api; impl Backend for Host { endpoint(self):String=self.name }");
+    let root = r#"import type {Host,Backend} from input::lib::api;
+        {inputs.lib.path:"./lib",outputs=i=>let host=Host{name:"dev"}; in {a:host:endpoint(),b:Backend::endpoint(host),c:(host as dyn Backend):endpoint(),d:host:address(),e:Backend{endpoint(self):String="dev"}:address()}}"#;
+    w.write("package.yax", root);
+    ok(w.cli(&["lock"]));
+    let r = ok(w.cli(&["flake-ref"]));
+    for k in ["a", "b", "c", "d", "e"] {
+        assert_eq!(eval(&w.0, r.trim(), k), json!("dev"));
+    }
+    w.write(
+        "package.yax",
+        &root.replace(
+            "{inputs.lib.path",
+            "impl Host { f(self):Int=1 } {inputs.lib.path",
+        ),
+    );
+    fails(w.cli(&["check"]), "owned by this package");
+}
+
+#[test]
+fn manifest_methods_can_select_a_dependency_lazily() {
+    let w = Workspace::new();
+    w.write("lib/package.yax", "{outputs=i=>{answer:42}}");
+    w.write("package.yax",r#"interface Locator { path(self):String } enum Source { Local {dir:String} }
+        impl Locator for Source {path(self):String=self.dir}
+        let src=Source::Local{dir:"./lib"}; in {inputs.lib.path:Locator::path(src), outputs=i=>{answer:i.lib.answer}}"#);
+    ok(w.cli(&["lock"]));
+    let r = ok(w.cli(&["flake-ref"]));
+    assert_eq!(eval(&w.0, r.trim(), "answer"), json!(42));
 }

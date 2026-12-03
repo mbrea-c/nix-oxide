@@ -8,7 +8,12 @@ impl Checker<'_> {
         fields: &[(Vec<AttributeKey>, Expr)],
         env: &Types,
     ) -> Result<(Type, String)> {
-        let Some(Type::Enum(ty)) = self.aliases.get(&name.name) else {
+        let Some(concrete) = self
+            .aliases
+            .get(&name.name)
+            .cloned()
+            .filter(|t| t.enum_data().is_some())
+        else {
             return Err(Error::at(
                 name.span.clone(),
                 format!("{} is not an enum", name.name),
@@ -20,7 +25,7 @@ impl Checker<'_> {
                 format!("{} names both an enum and a value", name.name),
             ));
         }
-        let ty = ty.clone();
+        let ty = concrete.enum_data().unwrap();
         let required = ty.variants.get(&tag.name).ok_or_else(|| {
             Error::at(
                 tag.span.clone(),
@@ -37,7 +42,7 @@ impl Checker<'_> {
                     format!("unknown field {} on {}::{}", key.name, ty.name, tag.name),
                 ));
             };
-            let value = self.expr(expr, env)?;
+            let value = self.expr_expected(expr, env, Some(want))?;
             expect(want, &value, &expr.span)?;
             let guarded = if satisfies(want, &value.ty) {
                 value.nix
@@ -55,7 +60,7 @@ impl Checker<'_> {
             ));
         }
         nix.push('}');
-        let ty = Type::Enum(ty);
+        let ty = concrete;
         (self.report_type)(&name.span, &ty);
         (self.report_type)(&tag.span, &ty);
         Ok((ty, nix))
@@ -67,9 +72,10 @@ impl Checker<'_> {
         arms: &[MatchArm],
         span: &Span,
         env: &Types,
+        expected: Option<&Type>,
     ) -> Result<(Type, String)> {
         let value = self.expr(target, env)?;
-        let Type::Enum(ty) = value.ty else {
+        let Some(ty) = value.ty.enum_data() else {
             return Err(Error::at(
                 target.span.clone(),
                 format!("match requires an enum, found {}", value.ty),
@@ -92,8 +98,7 @@ impl Checker<'_> {
             let mut local = env.clone();
             let mut bindings = String::new();
             if let Some((name, tag)) = &arm.variant {
-                if !matches!(self.aliases.get(&name.name), Some(Type::Enum(expected)) if expected == &ty)
-                {
+                if self.aliases.get(&name.name).and_then(Type::enum_data) != Some(ty) {
                     return Err(Error::at(
                         name.span.clone(),
                         format!("expected a variant of {}", ty.name),
@@ -136,7 +141,7 @@ impl Checker<'_> {
             } else {
                 wildcard = true;
             }
-            let body = self.expr(&arm.body, &local)?;
+            let body = self.expr_expected(&arm.body, &local, expected)?;
             result = Some(match result {
                 None => body.ty,
                 Some(previous) => join(&previous, &body.ty, &arm.body.span)?,

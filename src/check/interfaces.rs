@@ -1,7 +1,7 @@
 use super::*;
 
 type Candidates = BTreeMap<String, BTreeSet<usize>>;
-pub(super) type Defaults = BTreeMap<String, Candidates>;
+pub(crate) type Defaults = BTreeMap<String, Candidates>;
 
 fn annotation(span: &Span, form: TypeForm) -> Annotation {
     Annotation {
@@ -21,7 +21,25 @@ fn arrow(arg: Annotation, result: Annotation) -> Annotation {
 
 // The receiver slot of an interface signature is self-relative. The selector
 // supplies the structural receiver type after the enclosing record is known.
-pub(super) fn interface_annotation(interface: &Interface) -> Annotation {
+pub(super) fn method_annotation(method: &Method) -> Annotation {
+    let span = &method.key.span;
+    let mut sig = method.result.clone().unwrap_or_else(|| dynamic(span));
+    if method.params.is_empty() {
+        sig = arrow(annotation(span, TypeForm::Unit), sig);
+    }
+    for p in method.params.iter().rev() {
+        sig = arrow(
+            p.annotation.clone().unwrap_or_else(|| dynamic(&p.key.span)),
+            sig,
+        );
+    }
+    if !method.generics.is_empty() {
+        sig = annotation(span, TypeForm::Poly(method.generics.clone(), Box::new(sig)));
+    }
+    arrow(annotation(&method.receiver, TypeForm::Receiver), sig)
+}
+
+pub(super) fn interface_annotation(interface: &Interface, id: ContractInfo) -> Annotation {
     let span = &interface.key.span;
     let mut fields: BTreeMap<_, _> = interface
         .fields
@@ -30,20 +48,7 @@ pub(super) fn interface_annotation(interface: &Interface) -> Annotation {
         .collect();
     let mut table = BTreeMap::new();
     for method in &interface.methods {
-        let mut sig = method.result.clone().unwrap();
-        if method.params.is_empty() {
-            sig = arrow(annotation(span, TypeForm::Unit), sig);
-        }
-        for p in method.params.iter().rev() {
-            sig = arrow(
-                p.annotation.clone().unwrap_or_else(|| dynamic(&p.key.span)),
-                sig,
-            );
-        }
-        table.insert(
-            method.key.name.clone(),
-            arrow(annotation(&method.receiver, TypeForm::Receiver), sig),
-        );
+        table.insert(method.key.name.clone(), method_annotation(method));
     }
     if !table.is_empty() {
         fields.insert(
@@ -54,10 +59,32 @@ pub(super) fn interface_annotation(interface: &Interface) -> Annotation {
     let mut parts: Vec<_> = interface
         .parents
         .iter()
-        .map(|p| annotation(&p.span, TypeForm::Name(p.name.clone())))
+        .map(|(p, args)| {
+            annotation(
+                &p.span,
+                if args.is_empty() {
+                    TypeForm::Name(p.name.clone())
+                } else {
+                    TypeForm::Apply(p.clone(), args.clone())
+                },
+            )
+        })
         .collect();
     parts.push(annotation(span, TypeForm::Record(fields)));
-    annotation(span, TypeForm::Intersection(parts))
+    let body = annotation(span, TypeForm::Merge(parts));
+    let body = annotation(span, TypeForm::Contract(id, Box::new(body)));
+    if interface.generics.is_empty() {
+        body
+    } else {
+        annotation(
+            span,
+            TypeForm::Template(
+                interface.key.clone(),
+                interface.generics.clone(),
+                Box::new(body),
+            ),
+        )
+    }
 }
 
 pub(super) fn merge_shapes(fields: &mut Types, next: Types, span: &Span) -> Result<()> {
@@ -69,7 +96,7 @@ pub(super) fn merge_shapes(fields: &mut Types, next: Types, span: &Span) -> Resu
                 for (key, ty) in new {
                     if methods
                         .insert(key.clone(), ty.clone())
-                        .is_some_and(|old| old != *ty)
+                        .is_some_and(|old| !generics::equivalent(&old, ty))
                     {
                         return Err(Error::at(
                             span.clone(),
@@ -77,7 +104,7 @@ pub(super) fn merge_shapes(fields: &mut Types, next: Types, span: &Span) -> Resu
                         ));
                     }
                 }
-            } else if *previous != value {
+            } else if !generics::equivalent(previous, &value) {
                 return Err(Error::at(
                     span.clone(),
                     format!("incompatible requirements for field {name}"),
@@ -108,7 +135,7 @@ pub(super) fn inherit_defaults(
         ));
     }
     let mut methods = Candidates::new();
-    for parent in &interface.parents {
+    for (parent, _) in &interface.parents {
         if !interfaces.contains_key(&parent.name) && !cache.contains_key(&parent.name) {
             return Err(Error::at(
                 parent.span.clone(),
@@ -148,16 +175,24 @@ pub(super) fn inherit_defaults(
     Ok(())
 }
 
-fn function(arg: Type, result: Type) -> Type {
+pub(super) fn function(arg: Type, result: Type) -> Type {
     Type::Function(Box::new(arg), Box::new(result))
 }
 
-struct Signature {
+pub(super) struct Signature {
+    constraints: Types,
+    generics: Vec<String>,
     params: Vec<Type>,
     result: Type,
 }
 impl Signature {
-    fn bound(&self) -> Type {
+    pub(super) fn bound(&self) -> Type {
+        generics::poly(
+            &self.generics,
+            generics::constrained(self.constraints.clone(), self.body_type()),
+        )
+    }
+    fn body_type(&self) -> Type {
         if self.params.is_empty() {
             return function(Type::Unit, self.result.clone());
         }
@@ -170,8 +205,8 @@ impl Signature {
     }
 }
 
-// An anonymous implementation can be reused with any receiver that supplies
-// the members it reads. Passing self as a whole value requires its whole shape.
+// Infer the fields needed while checking the method body. Extraction separately
+// requires the concrete identity of the object that supplied the method.
 fn inferred_receiver(method: &Method, fields: &Types) -> Type {
     let mut uses = BTreeSet::new();
     free_variables(method.body.as_ref().unwrap(), &mut uses);
@@ -179,7 +214,7 @@ fn inferred_receiver(method: &Method, fields: &Types) -> Type {
     let mut methods = Types::new();
     for (_, access) in uses.into_iter().filter(|(name, _)| *name == "self") {
         match access {
-            Access::Value => return Type::Record(fields.clone()),
+            Access::Value => return Type::OpenRecord(fields.clone()),
             Access::Field(name) => {
                 if let Some(ty) = fields.get(name) {
                     required.insert(name.to_owned(), ty.clone());
@@ -199,15 +234,60 @@ fn inferred_receiver(method: &Method, fields: &Types) -> Type {
             .entry("__methods".into())
             .or_insert(Type::Record(methods));
     }
-    Type::Record(required)
+    Type::OpenRecord(required)
 }
 
 impl Checker<'_> {
-    fn method_signature(&mut self, method: &Method, required: Option<&Type>) -> Result<Signature> {
-        let mut expected = required.and_then(|sig| match sig {
+    pub(super) fn method_signature(
+        &mut self,
+        method: &Method,
+        required: Option<&Type>,
+    ) -> Result<Signature> {
+        let expected = required.and_then(|sig| match sig {
             Type::Function(_, bound) => Some(bound.as_ref()),
             _ => None,
         });
+        let inherited_bounds = expected
+            .and_then(|t| match t {
+                Type::Poly(_, body) => Some(generics::constraints(body)),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let (inherited, body) = expected.map(generics::parts).unwrap_or((&[], &Type::Dyn));
+        let ids = if method.generics.is_empty() {
+            inherited.to_vec()
+        } else {
+            generics::parameter_ids(&method.generics)
+        };
+        if expected.is_some() {
+            generics::arity(inherited.len(), ids.len(), &method.key.span)?;
+        }
+        let vars = inherited
+            .iter()
+            .cloned()
+            .zip(ids.iter().cloned().map(Type::Param))
+            .collect();
+        let body = generics::substitute(body, &vars);
+        let mut expected = expected.map(|_| &body);
+        let outer = self.type_scope.clone();
+        let (local, mut constraints) = bound_scope(
+            &method.generics,
+            &self.definitions,
+            &mut self.aliases,
+            &mut BTreeSet::new(),
+            &outer,
+        )?;
+        self.type_scope = local;
+        if method.generics.is_empty() {
+            constraints = inherited_bounds;
+            generics::bind(&mut self.type_scope, &ids);
+            for (id, b) in &constraints {
+                self.type_scope.insert(
+                    parameter_name(id).into(),
+                    Type::Bound(id.clone(), Box::new(b.clone())),
+                );
+            }
+        }
         let mut params = Vec::new();
         for p in &method.params {
             let inherited = match expected {
@@ -233,9 +313,15 @@ impl Checker<'_> {
             Some(a) => self.annotation(a)?,
             None => expected.cloned().unwrap_or(Type::Dyn),
         };
-        let sig = Signature { params, result };
+        self.type_scope = outer;
+        let sig = Signature {
+            constraints,
+            generics: ids,
+            params,
+            result,
+        };
         if let Some(Type::Function(_, bound)) = required
-            && **bound != sig.bound()
+            && !generics::equivalent(bound, &sig.bound())
         {
             return Err(Error::at(
                 method.key.span.clone(),
@@ -245,7 +331,7 @@ impl Checker<'_> {
         Ok(sig)
     }
 
-    fn implementation(
+    pub(super) fn implementation(
         &mut self,
         method: &Method,
         receiver: &Type,
@@ -260,11 +346,22 @@ impl Checker<'_> {
             (self.report_type)(&p.key.span, ty);
         }
         let body = method.body.as_ref().unwrap();
-        let value = self.expr(body, &local)?;
+        let outer = self.type_scope.clone();
+        generics::bind(&mut self.type_scope, &sig.generics);
+        for (id, b) in &sig.constraints {
+            self.type_scope.insert(
+                parameter_name(id).into(),
+                Type::Bound(id.clone(), Box::new(b.clone())),
+            );
+        }
+        let value = self.expr_expected(body, &local, Some(&sig.result))?;
+        self.type_scope = outer;
         expect(&sig.result, &value, &body.span)?;
         let label = self.label(&method.key.span, &method.key.name);
         let mut code = guard(&value.nix, &sig.result, &label);
         let inferred = Signature {
+            constraints: sig.constraints.clone(),
+            generics: sig.generics.clone(),
             params: sig.params.clone(),
             result: if sig.result == Type::Dyn && method.result.is_none() {
                 value.ty
@@ -288,23 +385,86 @@ impl Checker<'_> {
         ))
     }
 
+    fn declared_receiver(&self, name: &str) -> Type {
+        match &self.aliases[name] {
+            s @ Type::Template(_, params, _) => Type::Applied(
+                Box::new(s.clone()),
+                params
+                    .iter()
+                    .map(|id| match s {
+                        Type::Template(_, _, body)
+                            if let Some(bound) = generics::constraints(body).get(id) =>
+                        {
+                            Type::Bound(id.clone(), Box::new(bound.clone()))
+                        }
+                        _ => Type::Param(id.clone()),
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    // Follow the same inheritance edge that contributed this default, carrying
+    // the child's actual arguments into each successive parent.
+    fn default_receiver(&mut self, name: &str, instance: &Type, origin: usize) -> Result<Type> {
+        let interface = &self.file.interfaces[name];
+        if interface.methods.iter().any(|m| m.key.span.start == origin) {
+            return Ok(instance.clone());
+        }
+        for (parent, args) in &interface.parents {
+            if !self.defaults[&parent.name]
+                .values()
+                .any(|origins| origins.contains(&origin))
+            {
+                continue;
+            }
+            let outer = self.type_scope.clone();
+            if let Type::Applied(_, actual) = instance {
+                self.type_scope.extend(
+                    interface
+                        .generics
+                        .iter()
+                        .zip(actual)
+                        .map(|(p, a)| (p.name.clone(), a.clone())),
+                );
+            }
+            let schema = self.aliases[&parent.name].clone();
+            let ty = if args.is_empty() {
+                schema
+            } else {
+                let args = args
+                    .iter()
+                    .map(|a| self.annotation(a))
+                    .collect::<Result<_>>()?;
+                generics::apply(&schema, args, &parent.span)?
+            };
+            self.type_scope = outer;
+            return self.default_receiver(&parent.name, &ty, origin);
+        }
+        unreachable!("inheritance graph records the declaring interface")
+    }
+
     pub(super) fn check_defaults(&mut self) -> Result<()> {
         for (name, iface) in &self.file.interfaces {
-            for method in &iface.methods {
-                self.default_receivers
-                    .insert(method.key.span.start, self.aliases[name].clone());
-            }
-        }
-        for (name, iface) in &self.file.interfaces {
-            let receiver = self.aliases[name].clone();
+            let receiver = self.declared_receiver(name);
+            let outer = self.type_scope.clone();
+            (self.type_scope, _) = bound_scope(
+                &iface.generics,
+                &self.definitions,
+                &mut self.aliases,
+                &mut BTreeSet::new(),
+                &outer,
+            )?;
             (self.report_type)(&iface.key.span, &receiver);
-            let Type::Record(shape) = &receiver else {
+            let shape = generics::shape(&receiver);
+            let Type::Record(shape) = shape.as_ref() else {
                 unreachable!()
             };
             for (key, _) in &iface.fields {
                 (self.report_type)(&key.span, &shape[&key.name]);
             }
-            for parent in &iface.parents {
+            for (parent, _) in &iface.parents {
                 (self.report_type)(&parent.span, &self.aliases[&parent.name]);
             }
             for method in &iface.methods {
@@ -322,6 +482,7 @@ impl Checker<'_> {
                     );
                 }
             }
+            self.type_scope = outer;
         }
         Ok(())
     }
@@ -348,8 +509,48 @@ impl Checker<'_> {
         record: &Record,
         env: &Types,
         span: &Span,
+        expected: Option<&Type>,
     ) -> Result<(Type, String)> {
-        let (mut fields, mut entries_nix) = self.record_fields(&record.fields, env)?;
+        let declared = record
+            .constructor
+            .as_ref()
+            .and_then(|k| self.aliases.get(&k.name))
+            .cloned();
+        let context = match declared.as_ref() {
+            Some(Type::Template(..)) => None,
+            Some(ty) => Some(ty),
+            None => expected,
+        };
+        let (mut fields, mut entries_nix) = self.record_fields(&record.fields, env, context)?;
+        if let Some(key) = &record.constructor
+            && let Some(Type::Named(target)) = self.aliases.get(&key.name)
+        {
+            let Type::Record(required) = &target.data else {
+                return Err(Error::at(
+                    key.span.clone(),
+                    "use an enum variant constructor",
+                ));
+            };
+            generics::arity(0, record.arguments.len(), &key.span)?;
+            if !record.methods.is_empty() || required.keys().ne(fields.keys()) {
+                return Err(Error::at(
+                    span.clone(),
+                    format!(
+                        "{} requires exactly the declared fields: {}",
+                        target.name,
+                        required.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+            }
+            let ty = Type::Named(target.clone());
+            let value = Value::new(Type::Record(fields), format!("{{ {entries_nix}}}"));
+            expect(&target.data, &value, span)?;
+            (self.report_type)(&key.span, &ty);
+            return Ok((
+                ty,
+                guard(&value.nix, &target.data, &self.label(span, &key.name)),
+            ));
+        }
         if record.constructor.is_none() && record.methods.is_empty() {
             return Ok((Type::Record(fields), format!("{{ {entries_nix}}}")));
         }
@@ -369,13 +570,56 @@ impl Checker<'_> {
                     format!("unknown interface constructor {}", key.name),
                 )
             })?;
-            let shape = self.aliases[&key.name].clone();
+            let schema = self.aliases[&key.name].clone();
+            let shape = if let Type::Template(_, ps, body) = &schema {
+                let args = if record.arguments.is_empty() {
+                    let expanded = shape(body);
+                    let Type::Record(required) = expanded.as_ref() else {
+                        unreachable!()
+                    };
+                    let mut vars = Types::new();
+                    for (keys, expr) in &record.fields {
+                        let name = &keys[0].name;
+                        if let Some(want) = required.get(name) {
+                            generics::infer(want, &fields[name], ps, &mut vars, &expr.span)?;
+                        }
+                    }
+                    ps.iter()
+                        .map(|p| {
+                            vars.get(p).cloned().ok_or_else(|| {
+                                Error::at(
+                                    key.span.clone(),
+                                    format!(
+                                        "cannot infer {}; supply type arguments to {}",
+                                        parameter_name(p),
+                                        key.name
+                                    ),
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    record
+                        .arguments
+                        .iter()
+                        .map(|a| self.annotation(a))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                generics::apply(&schema, args, &key.span)?
+            } else {
+                generics::arity(0, record.arguments.len(), &key.span)?;
+                schema
+            };
             (self.report_type)(&key.span, &shape);
-            let Type::Record(attrs) = &shape else {
+            let expanded = generics::shape(&shape);
+            let Type::Record(attrs) = expanded.as_ref() else {
                 unreachable!()
             };
             if let Some(Type::Record(required)) = attrs.get("__methods") {
                 table = required.clone();
+                for key in required.keys() {
+                    defaults.entry(key.clone()).or_default();
+                }
             }
             contract = Some(shape);
         }
@@ -384,19 +628,31 @@ impl Checker<'_> {
             let key = &method.key.name;
             let required = table.get(key);
             let sig = self.method_signature(method, required)?;
-            let overrides = required.is_some();
             defaults.remove(key);
             table.insert(key.clone(), function(Type::Receiver, sig.bound()));
-            signatures.push((sig, overrides));
+            signatures.push(sig);
         }
         if !table.is_empty() {
             fields.insert("__methods".into(), Type::Record(table.clone()));
         }
         let mut entries = Vec::new();
         let mut used_defaults = BTreeSet::new();
+        let mut inherited_receiver = false;
         for (key, origins) in defaults {
             let origin = match origins.len() {
                 1 => origins.first().unwrap(),
+                0 if let Some(info) = contract.as_ref().and_then(Type::contract_info)
+                    && info.defaults.contains(&key) =>
+                {
+                    let path = self.provider_path(&info.owner, &info.source, span)?;
+                    entries.push(format!(
+                        "{}=(import {path}).{}.{};",
+                        quote(&key),
+                        quote(&info.name),
+                        quote(&key)
+                    ));
+                    continue;
+                }
                 0 => {
                     return Err(Error::at(
                         span.clone(),
@@ -411,22 +667,33 @@ impl Checker<'_> {
                 }
             };
             used_defaults.insert(*origin);
-            entries.push(format!("{} = yaxDefault{origin};", quote(&key)));
+            let mut default = format!("yaxDefault{origin}");
             // Extracted defaults accept the receiver of their declaring interface,
             // independently of extra fields on this particular constructed value.
             if let Type::Function(_, bound) = &table[&key] {
-                table.insert(
-                    key.clone(),
-                    function(self.default_receivers[origin].clone(), *bound.clone()),
-                );
+                let instance = contract.as_ref().unwrap();
+                let receiver = self.default_receiver(
+                    &record.constructor.as_ref().unwrap().name,
+                    instance,
+                    *origin,
+                )?;
+                if let Type::Applied(schema, args) = &receiver
+                    && let Type::Template(_, params, body) = schema.as_ref()
+                    && !generics::constraints(body).is_empty()
+                {
+                    let vars = params.iter().cloned().zip(args.iter().cloned()).collect();
+                    if let Some(Type::Function(_, result)) = nominal::requirements(body).get(&key) {
+                        let signature = function(*body.clone(), *result.clone());
+                        default = self.specialized_code(&default, &signature, &vars, span)?;
+                    }
+                }
+                inherited_receiver |= receiver != *instance;
+                table.insert(key.clone(), function(receiver, *bound.clone()));
             }
+            entries.push(format!("{} = {default};", quote(&key)));
         }
-        for (method, (sig, overrides)) in record.methods.iter().zip(signatures) {
-            let receiver = if overrides {
-                contract.as_ref().unwrap().clone()
-            } else {
-                inferred_receiver(method, &fields)
-            };
+        for (method, sig) in record.methods.iter().zip(signatures) {
+            let receiver = inferred_receiver(method, &fields);
             let value = self.implementation(method, &receiver, &sig, env)?;
             entries.push(format!("{} = {};", quote(&method.key.name), value.nix));
             table.insert(method.key.name.clone(), value.ty);
@@ -444,11 +711,27 @@ impl Checker<'_> {
                 &self.label(span, "interface construction"),
             );
             // Construction establishes the declared types of dynamic fields.
-            if let (Type::Record(actual), Type::Record(required)) = (&mut value.ty, shape) {
+            let expanded = generics::shape(&shape);
+            if let (Type::Record(actual), Type::Record(required)) =
+                (&mut value.ty, expanded.as_ref())
+            {
                 for (key, ty) in required {
-                    if actual.get(&key) == Some(&Type::Dyn) {
-                        actual.insert(key, ty);
+                    if actual.get(key) == Some(&Type::Dyn) {
+                        actual.insert(key.clone(), ty.clone());
                     }
+                }
+            }
+            if let (Type::Applied(..), Type::Record(actual), Type::Record(required)) =
+                (&shape, &value.ty, expanded.as_ref())
+            {
+                // Keep structural refinements and the narrower receiver of an
+                // inherited default. Otherwise show the applied interface at hover.
+                let new_methods = record.methods.iter().any(|method| {
+                    !matches!(required.get("__methods"), Some(Type::Record(table))
+                        if table.contains_key(&method.key.name))
+                });
+                if !inherited_receiver && !new_methods && actual.keys().eq(required.keys()) {
+                    value.ty = shape;
                 }
             }
         }
@@ -456,6 +739,12 @@ impl Checker<'_> {
             value.nix = self.with_defaults(value.nix, &used_defaults);
         } else {
             self.referenced_defaults.extend(used_defaults);
+        }
+        if !entries.is_empty() {
+            value.ty = Type::Object(
+                self.context.enum_id(self.path, &format!("@{}", span.start)),
+                Box::new(value.ty),
+            );
         }
         Ok((value.ty, value.nix))
     }
@@ -469,8 +758,40 @@ impl Checker<'_> {
     ) -> Result<(Type, String)> {
         let unbound = access == MethodAccess::Unbound;
         let value = self.expr(base, env)?;
+        if let Type::Named(target) = &value.ty
+            && target.has_method(&key.name)
+        {
+            return self.named_method(target, &value, None, key, access);
+        }
+        if unbound
+            && matches!(
+                value.ty,
+                Type::Dyn
+                    | Type::View(..)
+                    | Type::Intersection(..)
+                    | Type::Contract(..)
+                    | Type::OpenRecord(..)
+                    | Type::Bound(..)
+            )
+        {
+            return Err(Error::at(
+                key.span.clone(),
+                "unbound extraction requires a known concrete receiver",
+            ));
+        }
         let mut receiver_guard = None;
-        let ty = match &value.ty {
+        let expanded = generics::shape(&value.ty);
+        if let Some(result) = collections::select(
+            expanded.as_ref(),
+            matches!(value.ty, Type::Record(_)),
+            &value.nix,
+            key,
+            access,
+        )? {
+            (self.report_type)(&key.span, &result.0);
+            return Ok(result);
+        }
+        let ty = match expanded.as_ref() {
             Type::Dyn => Type::Dyn,
             Type::Record(attrs) => {
                 let signature = match attrs.get("__methods") {
@@ -492,14 +813,14 @@ impl Checker<'_> {
                                     &self.label(&key.span, "unbound self"),
                                 ));
                             }
-                            function(
-                                if **receiver == Type::Receiver {
-                                    value.ty.clone()
-                                } else {
-                                    *receiver.clone()
-                                },
-                                *result.clone(),
-                            )
+                            let concrete = if **receiver == Type::Receiver
+                                || matches!(value.ty, Type::Object(..))
+                            {
+                                value.ty.clone()
+                            } else {
+                                *receiver.clone()
+                            };
+                            generics::unbound(concrete, result)
                         } else {
                             expect(receiver, &value, &base.span)?;
                             *result.clone()

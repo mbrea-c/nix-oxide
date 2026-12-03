@@ -293,9 +293,21 @@ pub type Parser = String->Port;
 ---
 
 (source_file
-  (module_declaration (identifier))
-  (type_import (type_name (identifier)) (module_path (identifier) (identifier)))
-  (type_alias (identifier) (function_type (type_name (identifier)) (type_name (identifier)))))
+  (module_declaration
+    (identifier))
+  (type_import
+    (type_name
+      (identifier))
+    (module_path
+      (identifier)
+      (identifier)))
+  (type_alias
+    (identifier)
+    (function_type
+      (type_name
+        (identifier))
+      (type_name
+        (identifier)))))
 
 ================================================================================
 Qualified enum exports, shorthand and matches
@@ -366,3 +378,218 @@ in match remote {
         (attribute_set
           (attribute_shorthand
             (identifier)))))))
+
+==================
+Generic interfaces, methods, closures and search paths
+==================
+interface Box<T> { item: T, map<U>(self, f: T -> U): Box<U> }
+interface Wrapped<T> extends Box<List<T>> {}
+let
+  id = <T>(x: T) => x;
+  pair = <A, B>(x: A, y: B) => { x, y };
+  p = <nixpkgs>;
+  b = Box<Int> { item: 1, map<V>(self, f) = Box<V> { item: f(self.item) } };
+in b:map<Int>(id)
+
+---
+
+(source_file
+  (interface_declaration
+    (identifier)
+    (type_parameters
+      (type_name
+        (identifier)))
+    (interface_field
+      (identifier)
+      (type_name
+        (identifier)))
+    (interface_method
+      (identifier)
+      (type_parameters
+        (type_name
+          (identifier)))
+      (method_parameters
+        (parameter
+          (identifier)
+          (function_type
+            (type_name
+              (identifier))
+            (type_name
+              (identifier)))))
+      (applied_type
+        (type_name
+          (identifier))
+        (type_arguments
+          (type_name
+            (identifier))))))
+  (interface_declaration
+    (identifier)
+    (type_parameters
+      (type_name
+        (identifier)))
+    (applied_type
+      (type_name
+        (identifier))
+      (type_arguments
+        (list_type
+          (type_name
+            (identifier))))))
+  (let_expression
+    (binding
+      (identifier)
+      (lambda
+        (compact_type_parameters)
+        (parameters
+          (parameter
+            (identifier)
+            (type_name
+              (identifier))))
+        (identifier)))
+    (binding
+      (identifier)
+      (lambda
+        (type_parameters
+          (type_name
+            (identifier))
+          (type_name
+            (identifier)))
+        (parameters
+          (parameter
+            (identifier)
+            (type_name
+              (identifier)))
+          (parameter
+            (identifier)
+            (type_name
+              (identifier))))
+        (attribute_set
+          (attribute_shorthand
+            (identifier))
+          (attribute_shorthand
+            (identifier)))))
+    (binding
+      (identifier)
+      (lookup_path))
+    (binding
+      (identifier)
+      (constructor
+        (identifier)
+        (type_arguments
+          (type_name
+            (identifier)))
+        (attribute_set
+          (attribute
+            (attribute_path
+              (identifier))
+            (integer))
+          (method_definition
+            (identifier)
+            (type_parameters
+              (type_name
+                (identifier)))
+            (method_parameters
+              (parameter
+                (identifier)))
+            (constructor
+              (identifier)
+              (type_arguments
+                (type_name
+                  (identifier)))
+              (attribute_set
+                (attribute
+                  (attribute_path
+                    (identifier))
+                  (call
+                    (identifier)
+                    (arguments
+                      (selection
+                        (identifier)
+                        (identifier)))))))))))
+    (call
+      (specialization
+        (method_access
+          (identifier)
+          (identifier))
+        (type_arguments
+          (type_name
+            (identifier))))
+      (arguments
+        (identifier)))))
+
+==================
+Nominal receivers, qualified calls and bounded generics
+==================
+interface Backend { endpoint(self): String }
+struct Ssh { host: String }
+impl Backend for Ssh { endpoint(self): String = self.host }
+let keep = <T: Backend>(x: T) => x;
+in (s: dyn Backend) => <Ssh as Backend>::endpoint(keep(Ssh { host: "dev" }))
+---
+
+(source_file
+  (interface_declaration
+    (identifier)
+    (interface_method
+      (identifier)
+      (method_parameters)
+      (type_name
+        (identifier))))
+  (struct_declaration
+    (identifier)
+    (type_field
+      (identifier)
+      (type_name
+        (identifier))))
+  (impl_block
+    (type_name
+      (identifier))
+    (type_name
+      (identifier))
+    (method_definition
+      (identifier)
+      (method_parameters)
+      (type_name
+        (identifier))
+      (selection
+        (identifier)
+        (identifier))))
+  (let_expression
+    (binding
+      (identifier)
+      (lambda
+        (type_parameters
+          (bounded_parameter
+            (type_name
+              (identifier))
+            (type_name
+              (identifier))))
+        (parameters
+          (parameter
+            (identifier)
+            (type_name
+              (identifier))))
+        (identifier)))
+    (lambda
+      (parameters
+        (parameter
+          (identifier)
+          (dyn_type
+            (type_name
+              (identifier)))))
+      (qualified_call
+        (type_name
+          (identifier))
+        (type_name
+          (identifier))
+        (identifier)
+        (call
+          (identifier)
+          (arguments
+            (constructor
+              (identifier)
+              (attribute_set
+                (attribute
+                  (attribute_path
+                    (identifier))
+                  (string
+                    (string_content)))))))))))

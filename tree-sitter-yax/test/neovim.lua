@@ -17,7 +17,7 @@ end
 
 local lines = {
   "interface Host { port: Int; }",
-  "host: Host => {",
+  "host: dyn Host => {",
   "  port = host:portAt(2);",
   "  f = host::portAt;",
   "  path = <kiln/host>;",

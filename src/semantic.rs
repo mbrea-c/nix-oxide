@@ -36,7 +36,7 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
         Form::Let(bindings, body) => {
             let mut local = env.clone();
             for (name, value) in bindings {
-                let role = if matches!(value.form, Form::Lambda(..)) {
+                let role = if matches!(value.form, Form::Lambda(..) | Form::Generic(..)) {
                     NameRole::Function
                 } else {
                     NameRole::Variable
@@ -72,6 +72,13 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
         }
         Form::Call(f, arg) => {
             resolve(f, env, roles, true);
+            if let Form::Method(base, key, MethodAccess::Unbound) = &f.form
+                && let Form::Var(name) = &base.form
+                && env.get(name.as_str()) == Some(&NameRole::Type)
+            {
+                roles.insert(base.span.start, NameRole::Type);
+                roles.insert(key.span.start, NameRole::Function);
+            }
             resolve(arg, env, roles, false);
         }
         Form::Select(base, key) => {
@@ -132,7 +139,11 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
             resolve(a, env, roles, false);
             resolve(b, env, roles, false);
         }
-        Form::ImportLookup(value) | Form::Cast(value, _) => resolve(value, env, roles, false),
+        Form::Qualified(_, _, _, value)
+        | Form::Generic(_, value)
+        | Form::Specialize(value, _)
+        | Form::ImportLookup(value)
+        | Form::Cast(value, _) => resolve(value, env, roles, false),
         Form::Unit
         | Form::Int(_)
         | Form::String(_)
@@ -223,6 +234,7 @@ pub fn full(source: &str, augments_syntax: bool) -> Vec<usize> {
             })
         })
         .collect();
+    let tokens = parser::generic_heads(tokens);
     let mut roles = Roles::new();
     let file = parser::parse_tokens(tokens.clone(), &mut |start, role| {
         roles.insert(start, role);
@@ -241,13 +253,25 @@ pub fn full(source: &str, augments_syntax: bool) -> Vec<usize> {
             let before = env.len();
             for (name, ty) in &file.aliases {
                 if matches!(ty.form, TypeForm::Enum(_))
-                    || matches!(&ty.form, TypeForm::Name(alias) if env.contains_key(alias.as_str()))
+                    || ty
+                        .named_alias()
+                        .is_some_and(|alias| env.contains_key(alias))
                 {
                     env.insert(name.as_str(), NameRole::Type);
                 }
             }
             if env.len() == before {
                 break;
+            }
+        }
+        env.extend(
+            file.interfaces
+                .keys()
+                .map(|name| (name.as_str(), NameRole::Type)),
+        );
+        for block in &file.implementations {
+            for method in &block.methods {
+                resolve_method(method, &env, &mut roles);
             }
         }
         for interface in file.interfaces.values() {

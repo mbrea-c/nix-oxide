@@ -23,6 +23,7 @@ impl Checker<'_> {
         pattern: &Pattern,
         body: &Expr,
         env: &Types,
+        expected: Option<&Type>,
     ) -> Result<(Type, String)> {
         let mut fields = Types::new();
         let mut optional = BTreeSet::new();
@@ -30,6 +31,14 @@ impl Checker<'_> {
         let mut formals = Vec::new();
         let inputs =
             (self.input_body.as_ref() == Some(&body.span)).then(|| self.context.input_types());
+        let domain = match expected {
+            Some(Type::Function(arg, _)) => Some(generics::shape(arg)),
+            _ => None,
+        };
+        let contextual = match domain.as_deref() {
+            Some(Type::Record(fs) | Type::Pattern { fields: fs, .. }) => Some(fs),
+            _ => None,
+        };
         for (param, default) in &pattern.fields {
             let name = &param.key.name;
             let ty = match &param.annotation {
@@ -37,6 +46,7 @@ impl Checker<'_> {
                 None => inputs
                     .as_ref()
                     .and_then(|i| i.get(name))
+                    .or_else(|| contextual.and_then(|fs| fs.get(name)))
                     .cloned()
                     .unwrap_or(Type::Dyn),
             };
@@ -84,7 +94,7 @@ impl Checker<'_> {
             let mut checked_fields = String::new();
             for (parameter, _) in &pattern.fields {
                 let name = &parameter.key.name;
-                if parameter.annotation.is_some()
+                if (parameter.annotation.is_some() || contextual.is_some())
                     && !matches!(fields[name], Type::Dyn | Type::Receiver)
                 {
                     checked_fields.push_str(&format!("{} = yax_{name}; ", quote(name)));
@@ -116,7 +126,14 @@ impl Checker<'_> {
             };
             bindings.push_str(&format!("yax_{} = {checked}; ", key.name));
         }
-        let result = self.expr(body, &local)?;
+        let result = self.expr_expected(
+            body,
+            &local,
+            match expected {
+                Some(Type::Function(_, r)) => Some(r.as_ref()),
+                _ => None,
+            },
+        )?;
         let inner = if bindings.is_empty() {
             result.nix
         } else {

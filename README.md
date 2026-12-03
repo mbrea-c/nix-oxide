@@ -1,8 +1,288 @@
 # Yax
 
-Write a configuration in `.yax`, check its types, and compile it to ordinary Nix.
-You can use a single generated file in an existing configuration or publish a
-complete flake. Consumers of the generated files only need Nix.
+Yax is a gradually typed configuration language that compiles to ordinary Nix.
+Give an attribute set reusable methods. Here, a color can shade itself by
+shifting all three RGB channels.
+
+```yax
+interface Rgb {
+  red: Int,
+  green: Int,
+  blue: Int,
+}
+
+interface Color extends Rgb {
+  shade(self, amount: Int): dyn Rgb = {
+    red: self.red + amount,
+    green: self.green + amount,
+    blue: self.blue + amount,
+  },
+}
+
+let
+  blue = Color {
+    red: 64,
+    green: 128,
+    blue: 192,
+  };
+in {
+  darker: blue:shade(-24),
+  palette: [-24, 0, 24]:map(blue:shade),
+}
+```
+
+`blue:shade(-24)` passes `blue` as `self`. The equivalent Nix call is
+`blue.__methods.shade blue (-24)`. The palette passes the bound method to `map`, producing a `List<dyn Rgb>`
+with a darker shade, the original RGB channels, and a lighter shade. Yax checks each channel and the shade amount
+before Nix evaluates the palette.
+
+- **Reuse contracts.** Interfaces describe the fields and methods a function
+  needs. Compose interfaces, inherit method defaults, and share public types
+  across packages. Calls to native Yax dependencies are checked automatically.
+- **Match every case.** Tagged enums let you describe alternatives such as
+  local and SSH deployments. Adding a variant flags every match that needs an
+  arm for it.
+- **Keep your Nix code.** Import an existing `.nix` file as `Dyn` and check the
+  fields you use with a cast. Paths, interpolation, lazy evaluation, and named
+  arguments work with existing Nix modules and `callPackage`.
+
+## Writing Yax
+
+A value file contains one expression after its declarations. A type-only module may end after its declarations.
+Importing the file gives you that value. For example, this file exports a
+function.
+
+```text
+interface Options {
+  enabled: Bool,
+  port: Int,
+}
+
+options: dyn Options => {
+  services.openssh.enable: options.enabled,
+  services.openssh.ports: [options.port],
+}
+```
+
+- **Types.** Use `Bool`, `Int` (signed 64-bit), `String`, `Path`, `Dyn`,
+  `List<T>`, and structural records. A record annotation describes required
+  fields and accepts extra fields. Declare named record shapes with `interface`.
+  Use `type` to alias existing types, as in `type Port = Int;`,
+  `type Hosts = List<Host>;`, or `type View = dyn Named & dyn Ports;`. Aliases are
+  file-local and can refer to later declarations.
+- **Values.** Write fields as `field: value` and separate them with commas.
+  `{ host }` is shorthand for `{ host: host }`. Records support dotted and
+  quoted keys. The parser still accepts `field = value;` during migration and
+  `yax fmt` rewrites it. Use comma-separated lists, relative paths, integer addition,
+  and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
+- **Strings.** `"hello ${name}"` interpolates an Yax expression. Double-quoted strings
+  accept JSON escapes and `\${name}` produces literal `${name}`. Indented multiline
+  strings use Nix's `'' … ''` delimiters and indentation rules. Within them,
+  `''${HOME}` passes a literal shell expansion through to the script. Interpolating
+  a path or derivation retains its Nix store context. Quoted attribute names are static.
+- **Functions and bindings.** Write `x => x` or `x: Int => x + 1` and call it with
+  `f(41)`. Parentheses around a single parameter are optional, and the formatter
+  omits them. Use parentheses for two or more positional parameters. Write `(x: Int, y: Int) => x + y` for a curried function.
+  Both `f(x, y)` and `f(x)(y)` apply two arguments, and `f(x)` can be
+  passed around as a partial application. The checker infers return types. An unannotated parameter has type
+  `Dyn`. Names in a `let … in …` group share a scope and can be referenced
+  before their definition. This version diagnoses cycles in bindings, aliases,
+  and Yax imports.
+- **Named arguments.** `{ lib, port: Int ? 22, ... } => body` accepts a
+  single attribute set. Fields are required unless they have a `?` default.
+  Omit `...` to reject extra fields. Defaults are lazy and can refer to other
+  parameters. Use `args@{ port ? 22, ... } => body` to also bind the set
+  supplied by the caller. If `port` is annotated and supplied, `args.port` and
+  `port` share the same lazy type check. If omitted, its default is available
+  through `port` and the field stays absent from `args`. Nix's
+  `builtins.functionArgs` sees the field names and which have defaults, so
+  module systems and `callPackage` can supply them.
+  If an `outputs` pattern would shadow a name the compiler needs, such as
+  `builtins`, Yax emits a sibling `flake.yax-outputs.nix`. Publish it with the flake.
+- **Search paths.** `<nixpkgs/lib>` resolves when Nix evaluates the result.
+  `import <nixpkgs>` imports the resolved Nix expression and has type `Dyn`.
+  The standard resolver uses Nix's search path (for example, `-I`).
+  A lexical `__findFile` takes precedence and can return any Yax value. A Den
+  module can therefore use its injected resolver directly:
+
+  ```text
+  { __findFile, ... } => {
+    kiln.gaming.includes = [<kiln/amethyst>];
+  }
+  ```
+
+- **Local imports.** An `import ./ssh.yax` carries its inferred type into the
+  importing file. An `import ./settings.nix` has type `Dyn`. Use an expression
+  such as `settings.port as Int` to check a dynamic value. The compiler rejects
+  a statically known mismatch before it writes output.
+- **Lazy checks.** Generated functions check annotated arguments when Nix
+  demands them. A record field or list element can be checked individually.
+  Reading the SSH port leaves unrelated settings unevaluated.
+
+### Generics and collections
+
+Declare a type parameter on the interface when it belongs to every instance
+field or method that uses it. Declare it on the method when each call gets to
+choose a type.
+
+```yax
+interface Theme<T> {
+  light: T,
+  dark: T,
+  pick(self, darkMode: Bool): T = if darkMode then self.dark else self.light,
+  map<U>(self, f: T -> U): dyn Theme<U> = Theme {
+    light: f(self.light),
+    dark: f(self.dark),
+  },
+}
+```
+
+`Theme { light: 100, dark: 30 }` infers `Theme<Int>` from its fields.
+Use `Theme<Int> { ... }` to supply the argument explicitly. Conflicting
+field types produce a diagnostic. A child can forward a parameter with
+`interface NamedTheme<T> extends Theme<T>` or specialize it with
+`interface RgbTheme extends Theme<dyn Rgb>`. A method signature without a
+body requires an implementation for every type argument it declares.
+
+The same syntax works on a plain record, and function expressions can bind
+type parameters directly:
+
+```yax
+let
+  singleton = <T>(x: T) => [x];
+  theme = {
+    dark: true,
+    choose<T>(self, light: T, dark: T): T = if self.dark then dark else light,
+  };
+  pick = theme:choose;
+in {
+  backgrounds: singleton(pick("#ffffff", "#2e3440")),
+  brightness: pick(100, 30),
+}
+```
+
+Extracting a bound or unbound method preserves its type parameters.
+`pick(100, 30)` infers `Int`, and `pick<Int>(100, 30)` supplies it explicitly.
+Type arguments add no Nix function parameters. The [theme example](examples/generics/theme.yax)
+uses the same bound method to build a string theme and an integer theme.
+
+| Receiver | Methods |
+| --- | --- |
+| `List<T>` | `:map(f)`, `:filter(predicate)`, `:any(predicate)`, `:all(predicate)`, `:length()` |
+| `List<T>` | `:fold(initial, (acc, item) => ...)` uses Nix’s strict left fold and returns the initial value for an empty list |
+| Attribute set | `:keys()`, `:values()`, `:mapAttrs((name, value) => ...)` |
+
+For example, `hosts:filter(h => h.enabled):map(h => h.name)` checks the
+predicate and carries the host type into both callbacks. Attribute-set
+operations use Nix’s actual keys, including `__methods` when present.
+A record with mixed value types, or an open interface that admits extra keys,
+gives the callback a `Dyn` value. An explicit
+method takes precedence over a collection method of the same name.
+
+### Enums and matches
+
+```yax
+enum DeployTarget {
+  Local,
+  Ssh { host: String, port: Int },
+}
+
+target: DeployTarget => match target {
+  DeployTarget::Local => "localhost",
+  DeployTarget::Ssh { host, .. } => host,
+}
+```
+
+Construct values with `DeployTarget::Local` or
+`DeployTarget::Ssh { host: "builder", port: 2222 }`. A match must handle
+every variant or end in a wildcard arm such as `_ => "unknown"`. Pattern fields
+bind names in their arm. Use `..` to skip the remaining payload fields.
+Parenthesize a constructor with a payload when using it directly as the scrutinee.
+
+The Nix representation is an ordinary attrset such as
+`{ __tag = "Ssh"; host = "builder"; port = 2222; }`. Handwritten Nix can also
+construct those values. Casting a dynamic value to the enum checks the tag on
+demand and checks each payload field when it is read. Only `__tag` is reserved
+in the payload. Inside Yax, each enum is a distinct type, and `pub enum`
+makes it available to a type import.
+
+### Interfaces and methods
+
+An interface describes required fields and methods. Use `extends` for one or
+more parent interfaces and `&` when a consumer needs several structural
+contracts. An ordinary record can satisfy an interface by its shape.
+
+```text
+interface HasPort {
+  port: Int,
+}
+
+interface PortRange extends HasPort {
+  portAt(self, offset: Int): Int = self.port + offset,
+}
+
+interface Named {
+  name: String,
+}
+
+interface Service extends Named, PortRange {}
+
+let
+  ssh = Service { name: "ssh", port: 22 };
+  next = s: dyn Named & dyn PortRange => s:portAt(1);
+in next(ssh)
+```
+
+`Service { ... }` checks the supplied fields, preserves extra fields, and
+installs inherited defaults. A signature without a body requires an
+implementation. Supply a method with `portAt(self, offset) = ...` in the
+literal. Overrides inherit omitted argument and return types from the
+signature. Plain record literals can define methods too. A cast such as
+`import ./host.nix as dyn Service` checks the existing value lazily. Default
+implementations belong to construction.
+
+| Yax | Meaning | Nix for a variable `a` |
+|---|---|---|
+| `a.b(p)` | Call the ordinary function attribute | `a.b p` |
+| `a:b` | Take the method bound to `a` | `a.__methods.b a` |
+| `a:b(p)` | Call that bound method | `a.__methods.b a p` |
+| `a::b` | Take the unbound implementation | `a.__methods.b` |
+| `a::b(other, p)` | Use the implementation from `a` with `other` as its receiver | `a.__methods.b other p` |
+
+A method and an ordinary field can share a name. Nix code can implement or
+consume this same `__methods` attribute set directly. When a method has only
+`self`, invoke it with `a:b()`; Yax passes Nix `null` for the empty argument list.
+
+Repeated field requirements and method signatures must agree. A default
+inherited twice through a diamond is shared. If two parents supply different
+defaults for the same method, supply an explicit implementation in the child
+interface or in the constructor. Use `pub` to expose interfaces and aliases from a declared module.
+Cyclic type declarations are diagnosed. Compiled values and their method types
+can cross local Yax imports.
+
+An unbound method keeps the selected implementation and its lexical captures.
+Its new receiver must have the same concrete type. Two evaluations of one
+method-bearing literal share a type. Two separate literals each define their
+own type. Through a `dyn Backend` parameter, use a bound method or write
+`fleet:map(b => b:endpoint())`.
+
+### Named receivers and dispatch
+
+`struct SshBackend { host: String }` gives values constructed in different
+modules the same concrete type. Use `impl SshBackend { ... }` for inherent
+methods or `impl Backend for SshBackend { ... }` to check an interface
+implementation. Enums accept both forms. Inside an enum method, `self` can
+be matched or queried for a field common to every variant.
+
+When two interfaces implement the same method name, qualify the call with
+`Backend::endpoint(server)` or `<SshBackend as Backend>::endpoint(server)`.
+A parameter of type `dyn Backend` sees the interface members. A function
+like `<T: Backend>(server: T) => server` also preserves the concrete return
+type, so its caller can still read `host`. See the [fleet backend example](examples/backends.yax).
+
+The [hosts example](examples/interfaces/hosts.yax) uses both bound and unbound
+methods. Run `yax compile examples/interfaces/hosts.yax` and
+`nix-instantiate --eval --strict --json examples/interfaces/hosts.nix`.
 
 ## Install or develop with Nix
 
@@ -60,169 +340,6 @@ target/debug/yax compile examples/legacy/service.yax
 nix-instantiate --eval --strict --json examples/legacy/service.nix
 ```
 
-## Writing Yax
-
-A value file contains one expression after its declarations. A type-only module may end after its declarations.
-Importing the file gives you that value. For example, this file exports a
-function.
-
-```text
-interface Options {
-  enabled: Bool,
-  port: Int,
-}
-
-options: Options => {
-  services.openssh.enable: options.enabled,
-  services.openssh.ports: [options.port],
-}
-```
-
-- **Types.** Use `Bool`, `Int` (signed 64-bit), `String`, `Path`, `Dyn`,
-  `List<T>`, and structural records. A record annotation describes required
-  fields and accepts extra fields. Declare named record shapes with `interface`.
-  Use `type` to alias existing types, as in `type Port = Int;`,
-  `type Hosts = List<Host>;`, or `type View = Named & Ports;`. Aliases are
-  file-local and can refer to later declarations.
-- **Values.** Write fields as `field: value` and separate them with commas.
-  `{ host }` is shorthand for `{ host: host }`. Records support dotted and
-  quoted keys. The parser still accepts `field = value;` during migration and
-  `yax fmt` rewrites it. Use comma-separated lists, relative paths, integer addition,
-  and `if … then … else …`. Use `#` for line comments and `/* … */` for block comments.
-- **Strings.** `"hello ${name}"` interpolates an Yax expression. Double-quoted strings
-  accept JSON escapes and `\${name}` produces literal `${name}`. Indented multiline
-  strings use Nix's `'' … ''` delimiters and indentation rules. Within them,
-  `''${HOME}` passes a literal shell expansion through to the script. Interpolating
-  a path or derivation retains its Nix store context. Quoted attribute names are static.
-- **Functions and bindings.** Write `x => x` or `x: Int => x + 1` and call it with
-  `f(41)`. Parentheses around a single parameter are optional, and the formatter
-  omits them. Use parentheses for two or more positional parameters. Write `(x: Int, y: Int) => x + y` for a curried function.
-  Both `f(x, y)` and `f(x)(y)` apply two arguments, and `f(x)` can be
-  passed around as a partial application. The checker infers return types. An unannotated parameter has type
-  `Dyn`. Names in a `let … in …` group share a scope and can be referenced
-  before their definition. This version diagnoses cycles in bindings, aliases,
-  and Yax imports.
-- **Named arguments.** `{ lib, port: Int ? 22, ... } => body` accepts a
-  single attribute set. Fields are required unless they have a `?` default.
-  Omit `...` to reject extra fields. Defaults are lazy and can refer to other
-  parameters. Use `args@{ port ? 22, ... } => body` to also bind the set
-  supplied by the caller. If `port` is annotated and supplied, `args.port` and
-  `port` share the same lazy type check. If omitted, its default is available
-  through `port` and the field stays absent from `args`. Nix's
-  `builtins.functionArgs` sees the field names and which have defaults, so
-  module systems and `callPackage` can supply them.
-  If an `outputs` pattern would shadow a name the compiler needs, such as
-  `builtins`, Yax emits a sibling `flake.yax-outputs.nix`. Publish it with the flake.
-- **Search paths.** `<nixpkgs/lib>` resolves when Nix evaluates the result.
-  `import <nixpkgs>` imports the resolved Nix expression and has type `Dyn`.
-  The standard resolver uses Nix's search path (for example, `-I`).
-  A lexical `__findFile` takes precedence and can return any Yax value. A Den
-  module can therefore use its injected resolver directly:
-
-  ```text
-  { __findFile, ... } => {
-    kiln.gaming.includes = [<kiln/amethyst>];
-  }
-  ```
-
-- **Local imports.** An `import ./ssh.yax` carries its inferred type into the
-  importing file. An `import ./settings.nix` has type `Dyn`. Use an expression
-  such as `settings.port as Int` to check a dynamic value. The compiler rejects
-  a statically known mismatch before it writes output.
-- **Lazy checks.** Generated functions check annotated arguments when Nix
-  demands them. A record field or list element can be checked individually.
-  Reading the SSH port leaves unrelated settings unevaluated.
-
-### Enums and matches
-
-```yax
-enum DeployTarget {
-  Local,
-  Ssh { host: String, port: Int },
-}
-
-target: DeployTarget => match target {
-  DeployTarget::Local => "localhost",
-  DeployTarget::Ssh { host, .. } => host,
-}
-```
-
-Construct values with `DeployTarget::Local` or
-`DeployTarget::Ssh { host: "builder", port: 2222 }`. A match must handle
-every variant or end in a wildcard arm such as `_ => "unknown"`. Pattern fields
-bind names in their arm. Use `..` to skip the remaining payload fields.
-Parenthesize a constructor with a payload when using it directly as the scrutinee.
-
-The Nix representation is an ordinary attrset such as
-`{ __tag = "Ssh"; host = "builder"; port = 2222; }`. Handwritten Nix can also
-construct those values. Casting a dynamic value to the enum checks the tag on
-demand and checks each payload field when it is read. Only `__tag` is reserved
-in the payload. Inside Yax, each enum is a distinct type, and `pub enum`
-makes it available to a type import.
-
-### Interfaces and methods
-
-An interface describes required fields and methods. Use `extends` for one or
-more parent interfaces and `&` when a consumer needs several structural
-contracts. An ordinary record can satisfy an interface by its shape.
-
-```text
-interface HasPort {
-  port: Int,
-}
-
-interface PortRange extends HasPort {
-  portAt(self, offset: Int): Int = self.port + offset,
-}
-
-interface Named {
-  name: String,
-}
-
-interface Service extends Named, PortRange {}
-
-let
-  ssh = Service { name: "ssh", port: 22 };
-  next = s: Named & PortRange => s:portAt(1);
-in next(ssh)
-```
-
-`Service { ... }` checks the supplied fields, preserves extra fields, and
-installs inherited defaults. A signature without a body requires an
-implementation. Supply a method with `portAt(self, offset) = ...` in the
-literal. Overrides inherit omitted argument and return types from the
-signature. Plain record literals can define methods too. A cast such as
-`import ./host.nix as Service` checks the existing value lazily. Default
-implementations belong to construction.
-
-| Yax | Meaning | Nix for a variable `a` |
-|---|---|---|
-| `a.b(p)` | Call the ordinary function attribute | `a.b p` |
-| `a:b` | Take the method bound to `a` | `a.__methods.b a` |
-| `a:b(p)` | Call that bound method | `a.__methods.b a p` |
-| `a::b` | Take the unbound implementation | `a.__methods.b` |
-| `a::b(other, p)` | Use the implementation from `a` with `other` as its receiver | `a.__methods.b other p` |
-
-A method and an ordinary field can share a name. Nix code can implement or
-consume this same `__methods` attribute set directly. When a method has only
-`self`, invoke it with `a:b()`; Yax passes Nix `null` for the empty argument list.
-
-Repeated field requirements and method signatures must agree. A default
-inherited twice through a diamond is shared. If two parents supply different
-defaults for the same method, supply an explicit implementation in the child
-interface or in the constructor. Use `pub` to expose interfaces and aliases from a declared module.
-Cyclic type declarations are diagnosed. Compiled values and their method types
-can cross local Yax imports.
-
-For an unbound interface method, the receiver must satisfy the declaring
-interface. For an anonymous method that reads `self.port`, Yax can infer a
-receiver requiring only `port`. This lets an unbound implementation operate
-on a plain data record.
-
-The [hosts example](examples/interfaces/hosts.yax) uses both bound and unbound
-methods. Run `yax compile examples/interfaces/hosts.yax` and
-`nix-instantiate --eval --strict --json examples/interfaces/hosts.nix`.
-
 ## Packages and public types
 
 A native package starts at `package.yax`. It evaluates to a record with an
@@ -246,14 +363,14 @@ import type { SshOptions } from input::policy::contracts::ssh;
   },
   export.flake: true,
   outputs: { policy, inventory, ... } => {
-    nixosModules.default: policy.lib.ssh(inventory.lib.laptop as SshOptions),
+    nixosModules.default: policy.lib.ssh(inventory.lib.laptop as dyn SshOptions),
   },
 }
 ```
 
 - Native inputs carry their public output types automatically. `import type` introduces names for annotations and casts. An ordinary Nix flake enters as `Dyn`.
-- Declare a module with `mod ssh;` or publish it with `pub mod ssh;`. The root's `contracts` module lives in `contracts.yax`, and its `ssh` child lives in `contracts/ssh.yax`. Publish a type with `pub interface` or `pub type`. Use `pub import type { SshOptions } from pkg::contracts::ssh;` to re-export it.
-- A type import supplies the structural contract. To share a default method implementation, export a value that constructs the interface. A type-only module emits no Nix file.
+- Declare a module with `mod ssh;` or publish it with `pub mod ssh;`. The root's `contracts` module lives in `contracts.yax`, and its `ssh` child lives in `contracts/ssh.yax`. Use `pub struct`, `pub enum`, `pub interface`, or `pub type` to export a declaration. Use `pub import type { SshOptions } from pkg::contracts::ssh;` to re-export it.
+- A type import makes public structs, enums, and contracts available to the checker. Implementations belong to the concrete type’s package. The exporter includes their Nix code in a companion module, including when the declaring Yax file contains only declarations.
 - `pkg::contracts::ssh` names a module. `pkg/assets/icon.svg` names a file relative to the owning package. `import pkg/config/defaults.nix` loads a value. Both filesystem paths rebase when compiling with `-o`.
 - Yax infers output signatures, including function arguments and results. For an explicit contract, use a checked cast such as `lib.parse: (import ./parse.nix) as Parser` with `type Parser = String -> Int;`. A trusted Nix input declaration can instead set `inputs.inventory.trusted: "./inventory-types.yax"`, where that file declares an `Outputs` interface. A version-1 interface JSON artifact is also accepted there. Trusted declarations are assertions by the author.
 

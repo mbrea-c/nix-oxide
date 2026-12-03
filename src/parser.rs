@@ -29,12 +29,76 @@ pub struct Token<'a> {
 }
 
 pub fn lex(source: &str) -> Result<Vec<Token<'_>>> {
-    scan(source).collect()
+    Ok(generic_heads(scan(source).collect::<Result<_>>()?))
+}
+
+// A compact <T> in expression position is also a valid search path. Only
+// split it into type tokens if the following parameter list ends in an arrow.
+pub fn generic_heads(tokens: Vec<Token<'_>>) -> Vec<Token<'_>> {
+    let mut heads = BTreeSet::new();
+    let mut stack = Vec::new();
+    let mut previous = None;
+    let mut closed = None;
+    for (i, t) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.kind != Kind::Comment)
+    {
+        if t.text == "=>"
+            && let Some(binder) = closed
+        {
+            heads.insert(binder);
+        }
+        closed = None;
+        match t.text {
+            "(" => stack.push(previous.filter(|&j: &usize| tokens[j].kind == Kind::Lookup)),
+            ")" => closed = stack.pop().flatten(),
+            _ => {}
+        }
+        previous = Some(i);
+    }
+    let mut result = Vec::with_capacity(tokens.len() + 2 * heads.len());
+    for (i, t) in tokens.into_iter().enumerate() {
+        let name = t.text.strip_prefix('<').and_then(|s| s.strip_suffix('>'));
+        if heads.contains(&i)
+            && let Some(name) = name
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-'".contains(&b))
+        {
+            let start = t.span.start;
+            let end = t.span.end;
+            result.extend([
+                Token {
+                    kind: Kind::Symbol,
+                    text: "<",
+                    span: start..start + 1,
+                },
+                Token {
+                    kind: Kind::Word,
+                    text: name,
+                    span: start + 1..end - 1,
+                },
+                Token {
+                    kind: Kind::Symbol,
+                    text: ">",
+                    span: end - 1..end,
+                },
+            ]);
+        } else {
+            result.push(t)
+        }
+    }
+    result
 }
 
 // Failed tokens consume their span so editor clients can continue past a typo.
 pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
-    let mut after_list = false;
+    let mut after_name = false;
     let bytes = source.as_bytes();
     let mut pos = 0;
     let mut modes = Vec::new();
@@ -84,7 +148,7 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                 }
                 Kind::Comment
             } else if c == b'<'
-                && !after_list
+                && !after_name
                 && let Some(end) = remaining[1..]
                     .bytes()
                     .position(|b| !(b.is_ascii_alphanumeric() || b"._/-+".contains(&b)))
@@ -161,7 +225,7 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
                 return Some(Err(Error::at(start..pos, "unexpected character")));
             };
             if kind != Kind::Comment {
-                after_list = &source[start..pos] == "List";
+                after_name = kind == Kind::Word && !KEYWORDS.contains(&&source[start..pos]);
             }
             return Some(Ok(Token {
                 kind,
@@ -245,6 +309,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         i: 0,
         mark,
     };
+    let mut implementations = Vec::new();
     let mut aliases = BTreeMap::new();
     let mut interfaces = BTreeMap::new();
     let mut declaration_ends = Vec::new();
@@ -256,7 +321,10 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
     loop {
         let published = p.cur().text == "pub"
             && p.tokens.get(p.i + 1).is_some_and(|t| {
-                matches!(t.text, "mod" | "type" | "interface" | "enum" | "import")
+                matches!(
+                    t.text,
+                    "mod" | "type" | "interface" | "enum" | "struct" | "import"
+                )
             });
         if published {
             let token = p.bump();
@@ -326,7 +394,33 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                     span: start..end,
                 });
             }
-            "type" | "interface" | "enum" if next.is_some_and(|t| t.kind == Kind::Word) => {
+            "impl" if next.is_some_and(|t| t.kind == Kind::Word) => {
+                let keyword = p.bump();
+                (p.mark)(keyword.span.start, NameRole::Keyword);
+                let first = p.named_key(NameRole::Type)?;
+                let (contract, target) = if p.cur().text == "for" {
+                    let token = p.bump();
+                    (p.mark)(token.span.start, NameRole::Keyword);
+                    (Some(first), p.named_key(NameRole::Type)?)
+                } else {
+                    (None, first)
+                };
+                p.open_fields(false)?;
+                let mut methods = Vec::new();
+                while !p.take("}") {
+                    let key = p.key()?;
+                    methods.push(p.method(key, false)?);
+                    p.field_separator()?;
+                }
+                implementations.push(ImplBlock {
+                    target,
+                    contract,
+                    methods,
+                });
+            }
+            "type" | "interface" | "enum" | "struct"
+                if next.is_some_and(|t| t.kind == Kind::Word) =>
+            {
                 let keyword = p.bump();
                 (p.mark)(keyword.span.start, NameRole::Keyword);
                 let mut key = p.named_key(NameRole::Type)?;
@@ -357,7 +451,32 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                         },
                     );
                 }
-                if keyword.text == "enum" {
+                if keyword.text == "struct" {
+                    p.open_fields(false)?;
+                    let mut fields = BTreeMap::new();
+                    while !p.take("}") {
+                        let field = p.key()?;
+                        p.expect(":")?;
+                        if field.name == "__methods"
+                            || fields
+                                .insert(field.name.clone(), p.annotation(TypeContext::Annotation)?)
+                                .is_some()
+                        {
+                            return Err(Error::at(
+                                field.span,
+                                format!("reserved or duplicate field {}", field.name),
+                            ));
+                        }
+                        p.field_separator()?;
+                    }
+                    aliases.insert(
+                        name,
+                        Annotation {
+                            span: key.span,
+                            form: TypeForm::Struct(fields),
+                        },
+                    );
+                } else if keyword.text == "enum" {
                     aliases.insert(name, p.enum_declaration(key)?);
                 } else if keyword.text == "type" {
                     p.expect("=")?;
@@ -384,6 +503,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         return Err(p.error("expected end of file"));
     }
     Ok(File {
+        implementations,
         modules,
         imports,
         public,
@@ -400,6 +520,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
 enum TypeContext {
     Alias,
     Annotation,
+    Contract,
 }
 
 struct Parser<'a, 'm> {
@@ -462,12 +583,14 @@ impl<'a> Parser<'a, '_> {
         })
     }
     fn interface(&mut self, key: AttributeKey) -> Result<Interface> {
+        let generics = self.type_parameters()?;
         let mut parents = Vec::new();
         if self.cur().text == "extends" {
             let token = self.bump();
             (self.mark)(token.span.start, NameRole::Keyword);
             loop {
-                parents.push(self.named_key(NameRole::Type)?);
+                let parent = self.named_key(NameRole::Type)?;
+                parents.push((parent, self.type_arguments(TypeContext::Annotation)?));
                 if !self.take(",") {
                     break;
                 }
@@ -479,7 +602,7 @@ impl<'a> Parser<'a, '_> {
         let mut names = BTreeSet::new();
         while !self.take("}") {
             let member = self.key()?;
-            let method = self.cur().text == "(";
+            let method = matches!(self.cur().text, "(" | "<");
             if member.name == "__methods" || !names.insert((method, member.name.clone())) {
                 return Err(Error::at(
                     member.span,
@@ -496,6 +619,7 @@ impl<'a> Parser<'a, '_> {
         }
         Ok(Interface {
             key,
+            generics,
             parents,
             fields,
             methods,
@@ -563,8 +687,49 @@ impl<'a> Parser<'a, '_> {
             }),
         })
     }
+    fn type_parameters(&mut self) -> Result<Vec<TypeParameter>> {
+        let mut params = Vec::new();
+        if self.take("<") {
+            loop {
+                let key = self.named_key(NameRole::Type)?;
+                if BUILTIN_TYPES.contains(&key.name.as_str())
+                    || params.iter().any(|p: &TypeParameter| p.name == key.name)
+                {
+                    return Err(Error::at(
+                        key.span,
+                        format!("reserved or duplicate type parameter {}", key.name),
+                    ));
+                }
+                let bound = if self.take(":") {
+                    Some(self.intersection(TypeContext::Contract)?)
+                } else {
+                    None
+                };
+                params.push(TypeParameter { key, bound });
+                if !self.take(",") {
+                    break;
+                }
+            }
+            self.expect(">")?;
+        }
+        Ok(params)
+    }
+    fn type_arguments(&mut self, context: TypeContext) -> Result<Vec<Annotation>> {
+        let mut args = Vec::new();
+        if self.take("<") {
+            loop {
+                args.push(self.annotation(context)?);
+                if !self.take(",") {
+                    break;
+                }
+            }
+            self.expect(">")?;
+        }
+        Ok(args)
+    }
     fn method(&mut self, key: AttributeKey, declaration: bool) -> Result<Method> {
         (self.mark)(key.span.start, NameRole::Function);
+        let generics = self.type_parameters()?;
         self.expect("(")?;
         let receiver = self.cur().span.clone();
         self.expect("self")?;
@@ -600,6 +765,7 @@ impl<'a> Parser<'a, '_> {
             None
         };
         Ok(Method {
+            generics,
             key,
             receiver,
             params,
@@ -643,7 +809,11 @@ impl<'a> Parser<'a, '_> {
                 "declare record fields in an interface. A type alias can refer to it by name",
             ));
         }
-        let form = if self.take("{") {
+        let form = if self.cur().text == "dyn" {
+            let keyword = self.bump();
+            (self.mark)(keyword.span.start, NameRole::Keyword);
+            TypeForm::View(Box::new(self.type_atom(TypeContext::Contract)?))
+        } else if self.take("{") {
             let mut fields = BTreeMap::new();
             while !self.take("}") {
                 let span = self.cur().span.clone();
@@ -660,7 +830,7 @@ impl<'a> Parser<'a, '_> {
                     break;
                 }
             }
-            TypeForm::Record(fields)
+            TypeForm::OpenRecord(fields)
         } else if self.cur().text == "List" {
             self.name(NameRole::Type)?;
             self.expect("<")?;
@@ -668,7 +838,25 @@ impl<'a> Parser<'a, '_> {
             self.expect(">")?;
             TypeForm::List(Box::new(t))
         } else {
-            TypeForm::Name(self.name(NameRole::Type)?)
+            let key = self.named_key(NameRole::Type)?;
+            let args = self.type_arguments(if context == TypeContext::Contract {
+                TypeContext::Annotation
+            } else {
+                context
+            })?;
+            let raw = if args.is_empty() {
+                TypeForm::Name(key.name)
+            } else {
+                TypeForm::Apply(key, args)
+            };
+            if context == TypeContext::Contract {
+                raw
+            } else {
+                TypeForm::Value(Box::new(Annotation {
+                    span: start..self.tokens[self.i - 1].span.end,
+                    form: raw,
+                }))
+            }
         };
         Ok(Annotation {
             span: start..self.tokens[self.i - 1].span.end,
@@ -723,6 +911,24 @@ impl<'a> Parser<'a, '_> {
                         },
                     )
                 }
+            } else if self.cur().text == "<" {
+                let args = self.type_arguments(TypeContext::Annotation)?;
+                if constructor && self.cur().text == "{" && matches!(e.form, Form::Var(_)) {
+                    let Form::Var(name) = e.form else {
+                        unreachable!()
+                    };
+                    (self.mark)(start, NameRole::Type);
+                    self.bump();
+                    let Form::Record(mut record) =
+                        self.record(Some(AttributeKey { name, span: e.span }), false)?
+                    else {
+                        unreachable!()
+                    };
+                    record.arguments = args;
+                    Form::Record(record)
+                } else {
+                    Form::Specialize(Box::new(e), args)
+                }
             } else if self.take("(") {
                 loop {
                     let arg = if self.cur().text == ")" {
@@ -765,7 +971,7 @@ impl<'a> Parser<'a, '_> {
         while !self.take("}") {
             let span = self.cur().span.clone();
             let mut key = vec![self.key()?];
-            if self.cur().text == "(" && !payload {
+            if matches!(self.cur().text, "(" | "<") && !payload {
                 let name = key.pop().unwrap();
                 if !method_names.insert(name.name.clone()) {
                     return Err(Error::at(
@@ -836,6 +1042,7 @@ impl<'a> Parser<'a, '_> {
         );
         Ok(Form::Record(Record {
             constructor,
+            arguments: Vec::new(),
             fields,
             methods,
         }))
@@ -950,7 +1157,7 @@ impl<'a> Parser<'a, '_> {
             _ => false,
         }
     }
-    fn lambda(&mut self, constructor: bool) -> Result<Form> {
+    fn lambda(&mut self, constructor: bool, generic: bool) -> Result<Form> {
         let open = self.i;
         let grouped = self.take("(");
         let mut params = Vec::new();
@@ -965,7 +1172,7 @@ impl<'a> Parser<'a, '_> {
         if grouped {
             let close = self.i;
             self.expect(")")?;
-            if params.len() == 1 {
+            if params.len() == 1 && !generic {
                 (self.mark)(self.tokens[open].span.start, NameRole::OptionalDelimiter);
                 (self.mark)(self.tokens[close].span.start, NameRole::OptionalDelimiter);
                 if self.tokens[close - 1].text == "," {
@@ -1064,8 +1271,44 @@ impl<'a> Parser<'a, '_> {
     }
     fn atom(&mut self, constructor: bool) -> Result<Expr> {
         let start = self.cur().span.start;
-        let form = if self.is_lambda_head() {
-            self.lambda(constructor)?
+        let form = if self.cur().text == "<"
+            && self.tokens.get(self.i + 2).is_some_and(|t| t.text == "as")
+        {
+            self.bump();
+            let target = self.named_key(NameRole::Type)?;
+            self.expect("as")?;
+            let contract = self.named_key(NameRole::Type)?;
+            self.expect(">")?;
+            self.expect("::")?;
+            let method = self.named_key(NameRole::Function)?;
+            self.expect("(")?;
+            let receiver = self.expr()?;
+            let mut form = Form::Qualified(target, contract, method, Box::new(receiver));
+            while self.take(",") && self.cur().text != ")" {
+                let left = Expr {
+                    span: start..self.cur().span.start,
+                    form,
+                };
+                form = Form::Call(Box::new(left), Box::new(self.expr()?));
+            }
+            self.expect(")")?;
+            form
+        } else if self.cur().text == "<" {
+            let params = self.type_parameters()?;
+            let head = self.cur().span.start;
+            if self.cur().text != "(" {
+                return Err(self.error("expected generic function parameters"));
+            }
+            let form = self.lambda(constructor, true)?;
+            Form::Generic(
+                params,
+                Box::new(Expr {
+                    form,
+                    span: head..self.tokens[self.i - 1].span.end,
+                }),
+            )
+        } else if self.is_lambda_head() {
+            self.lambda(constructor, false)?
         } else if self.take("(") {
             let e = self.expr()?;
             self.expect(")")?;

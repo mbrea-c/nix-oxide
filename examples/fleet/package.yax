@@ -10,7 +10,7 @@ import type { SshOptions } from input::policy::contracts::ssh;
   },
   export.flake: true,
   outputs: { policy, inventory, ... } => let
-    laptop = inventory.lib.laptop as SshOptions;
+    laptop = inventory.lib.laptop as dyn SshOptions;
   in {
     nixosModules.default: policy.lib.ssh(laptop),
     nixosModules.service: policy.lib.service(laptop),

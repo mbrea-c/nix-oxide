@@ -1,0 +1,33 @@
+interface Theme<T> {
+  light: T,
+  dark: T,
+  pick(self, darkMode: Bool): T = if darkMode then self.dark else self.light,
+  map<U>(self, f: T -> U): dyn Theme<U> = Theme {
+    light: f(self.light),
+    dark: f(self.dark),
+  },
+}
+
+interface NamedTheme<T> extends Theme<T> {
+  name: String,
+}
+
+let
+  desktop = NamedTheme {
+    name: "desktop",
+    light: {
+      hex: "#ffffff",
+      brightness: 100,
+    },
+    dark: {
+      hex: "#2e3440",
+      brightness: 30,
+    },
+  };
+  project = desktop:map;
+  colors = project(swatch => swatch.hex);
+  brightness = project(swatch => swatch.brightness);
+in {
+  background: colors:pick(true),
+  levels: [brightness.light, brightness.dark],
+}

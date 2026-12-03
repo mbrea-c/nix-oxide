@@ -394,6 +394,12 @@ impl Graph {
             let mut context = Context {
                 root: Some(node.root.clone()),
                 instance: id.clone(),
+                package_roots: self
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.package.is_some())
+                    .map(|(id, n)| (id.clone(), n.root.clone()))
+                    .collect(),
                 discovery_roots: node
                     .package
                     .as_ref()
@@ -541,7 +547,7 @@ fn check_package(ctx: &Context, buffers: &Buffers) -> Result<Api> {
                 "outputs expects {domain}, but the package supplies {supplied}"
             ));
         }
-        match &**result {
+        match check::shape(result).as_ref() {
             Type::Record(fields) if fields.contains_key("yaxTypeSignatures") => {
                 return Err("yaxTypeSignatures is reserved for the generated interface".into());
             }

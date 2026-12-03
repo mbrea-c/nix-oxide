@@ -237,7 +237,7 @@ impl<'a> Project<'a> {
             };
             Ok(Value::new(ty, format!("(import {})", nix_path(dir, &dest))))
         };
-        let (v, helper) = Checker::run(
+        let compiled = Checker::run(
             crate::check::SourceFile {
                 syntax: &file,
                 text: source,
@@ -249,11 +249,22 @@ impl<'a> Project<'a> {
             &context,
             imported,
         )?;
-        if let Some(code) = helper {
+        for provider in compiled.method_sources {
+            if !self.active.contains(&provider) {
+                self.load(&provider, &provider.with_extension("nix"))
+                    .map_err(|d| Error::at(file.body.span.clone(), d.render()))?;
+            }
+        }
+        let v = compiled.value;
+        for (extension, code) in [
+            ("yax-outputs.nix", compiled.outputs),
+            ("yax-methods.nix", compiled.methods),
+        ] {
+            let Some(code) = code else { continue };
             self.helpers.push(Artifact {
                 ty: Type::Dyn,
                 type_only: false,
-                output: output.with_extension("yax-outputs.nix"),
+                output: output.with_extension(extension),
                 code: format!("{HEADER}{code}\n"),
             });
         }

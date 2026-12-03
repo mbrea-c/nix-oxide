@@ -112,9 +112,13 @@ fn uses(expr: &Expr, scope: &Scope, paths: &mut Paths) {
                 uses(v, scope, paths)
             }
         }
-        Form::Method(v, _, _) | Form::Select(v, _) | Form::Cast(v, _) | Form::ImportLookup(v) => {
-            uses(v, scope, paths)
-        }
+        Form::Qualified(_, _, _, v)
+        | Form::Generic(_, v)
+        | Form::Specialize(v, _)
+        | Form::Method(v, _, _)
+        | Form::Select(v, _)
+        | Form::Cast(v, _)
+        | Form::ImportLookup(v) => uses(v, scope, paths),
         Form::Call(a, b) | Form::Add(a, b) => {
             uses(a, scope, paths);
             uses(b, scope, paths);
@@ -168,15 +172,16 @@ fn demands(e: &Expr, alias: &str) -> Paths {
         _ => Paths::from([vec![]]),
     }
 }
-fn field<'a>(mut ty: &'a Type, path: &[String]) -> Option<&'a Type> {
+fn field(ty: &Type, path: &[String]) -> Option<Type> {
+    let mut value = ty.clone();
     for key in path {
-        match ty {
-            Type::Dyn => return Some(ty),
-            Type::Record(r) => ty = r.get(key)?,
+        value = match check::shape(&value).as_ref() {
+            Type::Dyn => return Some(Type::Dyn),
+            Type::Record(r) => r.get(key)?.clone(),
             _ => return None,
         }
     }
-    Some(ty)
+    Some(value)
 }
 
 pub(super) fn required(
@@ -195,12 +200,12 @@ pub(super) fn required(
             .ok_or_else(|| format!("original input does not provide {name}"))?;
         let got = field(&replacement.outputs, &path)
             .ok_or_else(|| format!("replacement lacks required {name}: {want}"))?;
-        if !check::satisfies(want, got) {
+        if !check::satisfies(&want, &got) {
             return Err(format!(
                 "incompatible replacement for {name}: requires {want}, found {got}"
             ));
         }
-        required.insert(name, want.clone());
+        required.insert(name, want);
     }
     Ok(required)
 }

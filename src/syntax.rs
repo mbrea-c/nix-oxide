@@ -22,6 +22,18 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Type {
+    Param(String),
+    Constraints(BTreeMap<String, Type>, Box<Type>),
+    Intersection(Vec<Type>, Box<Type>),
+    Bound(String, Box<Type>),
+    Contract(ContractInfo, Box<Type>),
+    Object(String, Box<Type>),
+    View(String, Box<Type>),
+    Named(Box<NamedType>),
+    Poly(Vec<String>, Box<Type>),
+    Template(String, Vec<String>, Box<Type>),
+    Applied(Box<Type>, Vec<Type>),
+    Recursive(String, Vec<Type>),
     Receiver,
     Unit,
     Int,
@@ -31,6 +43,7 @@ pub enum Type {
     Dyn,
     List(Box<Type>),
     Record(BTreeMap<String, Type>),
+    OpenRecord(BTreeMap<String, Type>),
     Pattern {
         fields: BTreeMap<String, Type>,
         optional: std::collections::BTreeSet<String>,
@@ -40,16 +53,93 @@ pub enum Type {
     Enum(EnumType),
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContractInfo {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub source: std::path::PathBuf,
+    pub defaults: std::collections::BTreeSet<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NamedType {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub source: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, std::path::PathBuf>,
+    pub data: Type,
+    pub methods: BTreeMap<String, Type>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EnumType {
     pub id: String,
     pub name: String,
     pub variants: BTreeMap<String, BTreeMap<String, Type>>,
 }
 
+pub fn parameter_name(id: &str) -> &str {
+    id.split_once('#').map_or(id, |(name, _)| name)
+}
+
+fn display_application(f: &mut fmt::Formatter, name: &str, args: &[Type]) -> fmt::Result {
+    write!(
+        f,
+        "{name}<{}>",
+        args.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn display_parameters(ids: &[String], body: &Type) -> String {
+    ids.iter()
+        .map(|id| {
+            let name = parameter_name(id);
+            if let Type::Constraints(bounds, _) = body
+                && let Some(bound) = bounds.get(id)
+            {
+                if let Type::View(contract, _) = bound {
+                    format!("{name}: {contract}")
+                } else {
+                    format!("{name}: {bound}")
+                }
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Contract(_, shape) => write!(f, "{shape}"),
+            Self::Named(n) => f.write_str(&n.name),
+            Self::Object(_, shape) => write!(f, "{shape}"),
+            Self::Bound(p, _) => f.write_str(parameter_name(p)),
+            Self::View(name, _) => write!(f, "dyn {name}"),
             Self::Enum(ty) => f.write_str(&ty.name),
+            Self::Intersection(parts, _) => f.write_str(
+                &parts
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" & "),
+            ),
+            Self::Constraints(_, body) => write!(f, "{body}"),
+            Self::Param(p) => f.write_str(parameter_name(p)),
+            Self::Poly(ps, body) => write!(f, "<{}>{body}", display_parameters(ps, body)),
+            Self::Template(name, ps, body) => write!(f, "{name}<{}>", display_parameters(ps, body)),
+            Self::Applied(template, args) => {
+                let Self::Template(name, ..) = template.as_ref() else {
+                    return Err(fmt::Error);
+                };
+                display_application(f, name, args)
+            }
+            Self::Recursive(name, args) => display_application(f, name, args),
             Self::Receiver => f.write_str("Self"),
             Self::List(t) => write!(f, "List<{t}>"),
             Self::Function(a, b) => write!(f, "({a}) -> {b}"),
@@ -70,7 +160,7 @@ impl fmt::Display for Type {
                 }
                 write!(f, "{{ {} }}", items.join(", "))
             }
-            Self::Record(fields) => {
+            Self::Record(fields) | Self::OpenRecord(fields) => {
                 let fields: Vec<_> = fields.iter().map(|(k, v)| format!("{k}: {v}")).collect();
                 write!(f, "{{ {} }}", fields.join(", "))
             }
@@ -84,17 +174,60 @@ pub struct Annotation {
     pub span: Span,
     pub form: TypeForm,
 }
+impl Annotation {
+    pub fn named_alias(&self) -> Option<&str> {
+        match &self.form {
+            TypeForm::Name(name) => Some(name),
+            TypeForm::Value(inner) => inner.named_alias(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NominalDecl {
+    pub id: String,
+    pub owner: String,
+    pub source: std::path::PathBuf,
+    pub name: String,
+    pub data: Annotation,
+    pub blocks: Vec<ImplBlock>,
+    pub extensions: BTreeMap<String, (Type, std::path::PathBuf)>,
+}
+
 #[derive(Clone, Debug)]
 pub enum TypeForm {
+    Poly(Vec<TypeParameter>, Box<Annotation>),
+    Template(AttributeKey, Vec<TypeParameter>, Box<Annotation>),
+    Apply(AttributeKey, Vec<Annotation>),
     Receiver,
     Name(String),
     Enum(EnumDecl),
+    Struct(BTreeMap<String, Annotation>),
+    Nominal(Box<NominalDecl>),
+    View(Box<Annotation>),
+    Contract(ContractInfo, Box<Annotation>),
+    Value(Box<Annotation>),
     Unit,
     Function(Box<Annotation>, Box<Annotation>),
     Intersection(Vec<Annotation>),
+    Merge(Vec<Annotation>),
     List(Box<Annotation>),
     Record(BTreeMap<String, Annotation>),
+    OpenRecord(BTreeMap<String, Annotation>),
 }
+#[derive(Clone, Debug)]
+pub struct TypeParameter {
+    pub key: AttributeKey,
+    pub bound: Option<Annotation>,
+}
+impl std::ops::Deref for TypeParameter {
+    type Target = AttributeKey;
+    fn deref(&self) -> &AttributeKey {
+        &self.key
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Parameter {
     pub key: AttributeKey,
@@ -116,6 +249,7 @@ pub enum LambdaParam {
 
 #[derive(Clone, Debug)]
 pub struct Method {
+    pub generics: Vec<TypeParameter>,
     pub key: AttributeKey,
     pub receiver: Span,
     pub params: Vec<Parameter>,
@@ -126,7 +260,8 @@ pub struct Method {
 #[derive(Clone, Debug)]
 pub struct Interface {
     pub key: AttributeKey,
-    pub parents: Vec<AttributeKey>,
+    pub generics: Vec<TypeParameter>,
+    pub parents: Vec<(AttributeKey, Vec<Annotation>)>,
     pub fields: Vec<(AttributeKey, Annotation)>,
     pub methods: Vec<Method>,
 }
@@ -134,6 +269,7 @@ pub struct Interface {
 #[derive(Clone, Debug, Default)]
 pub struct Record {
     pub constructor: Option<AttributeKey>,
+    pub arguments: Vec<Annotation>,
     pub fields: Fields,
     pub methods: Vec<Method>,
 }
@@ -151,8 +287,15 @@ pub struct PublicPath {
     pub span: Span,
 }
 
+#[derive(Clone, Debug)]
+pub struct ImplBlock {
+    pub target: AttributeKey,
+    pub contract: Option<AttributeKey>,
+    pub methods: Vec<Method>,
+}
 #[derive(Debug)]
 pub struct File {
+    pub implementations: Vec<ImplBlock>,
     pub modules: BTreeMap<String, bool>,
     pub public: std::collections::BTreeSet<String>,
     pub public_paths: BTreeMap<String, PublicPath>,
@@ -205,6 +348,9 @@ pub struct MatchArm {
 
 #[derive(Clone, Debug)]
 pub enum Form {
+    Qualified(AttributeKey, AttributeKey, AttributeKey, Box<Expr>),
+    Generic(Vec<TypeParameter>, Box<Expr>),
+    Specialize(Box<Expr>, Vec<Annotation>),
     Unit,
     Int(i64),
     Bool(bool),

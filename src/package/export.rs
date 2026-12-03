@@ -128,6 +128,9 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
         let mut project = Project::in_snapshot(&buffers, &dest);
         project.context = contexts[id].clone();
         project.context.root = Some(dest.clone());
+        for (owner, path) in &mut project.context.package_roots {
+            *path = vendor.join(encoded(owner));
+        }
         project.context.index(&buffers).map_err(|e| e.message)?;
         let staged_api = check_package(&project.context, &buffers)?;
         if staged_api != apis[id] {

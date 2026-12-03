@@ -53,10 +53,16 @@ pub fn nix_path(dir: &Path, target: &Path) -> String {
 }
 type Aliases = BTreeMap<String, Annotation>;
 pub(crate) type Types = BTreeMap<String, Type>;
+mod generics;
+pub(crate) use generics::shape;
+pub(crate) mod collections;
 mod interfaces;
+mod nominal;
 mod patterns;
 mod tagged;
-use interfaces::{Defaults, interface_annotation, merge_shapes};
+pub(crate) use interfaces::Defaults;
+use interfaces::{function, interface_annotation, merge_shapes};
+pub(crate) use nominal::external_impls;
 
 fn resolve(
     a: &Annotation,
@@ -64,33 +70,221 @@ fn resolve(
     cache: &mut Types,
     visiting: &mut BTreeSet<String>,
 ) -> Result<Type> {
+    resolve_scoped(a, aliases, cache, visiting, &Types::new(), None)
+}
+fn resolve_scoped(
+    a: &Annotation,
+    aliases: &Aliases,
+    cache: &mut Types,
+    visiting: &mut BTreeSet<String>,
+    scope: &Types,
+    enclosing: Option<(&str, usize)>,
+) -> Result<Type> {
+    let recurse = |a: &Annotation, cache: &mut Types, visiting: &mut BTreeSet<String>| {
+        resolve_scoped(a, aliases, cache, visiting, scope, enclosing)
+    };
     Ok(match &a.form {
         TypeForm::Receiver => Type::Receiver,
         TypeForm::Unit => Type::Unit,
         TypeForm::Function(a, b) => Type::Function(
-            Box::new(resolve(a, aliases, cache, visiting)?),
-            Box::new(resolve(b, aliases, cache, visiting)?),
+            Box::new(recurse(a, cache, visiting)?),
+            Box::new(recurse(b, cache, visiting)?),
         ),
-        TypeForm::Intersection(parts) => {
+        TypeForm::Intersection(parts) | TypeForm::Merge(parts) => {
+            let contract = matches!(a.form, TypeForm::Intersection(_));
+            let mut members = Vec::new();
+            let mut duplicates = BTreeSet::new();
+            let mut operation_names = BTreeSet::new();
             let mut fields = Types::new();
             for part in parts {
-                let Type::Record(next) = resolve(part, aliases, cache, visiting)? else {
+                let part_type = recurse(part, cache, visiting)?;
+                let Type::Record(mut next) = generics::shape(&part_type).into_owned() else {
                     return Err(Error::at(
                         part.span.clone(),
                         "an intersection requires record types",
                     ));
                 };
+                if contract {
+                    if let Some(Type::Record(methods)) = next.get_mut("__methods") {
+                        methods.retain(|k, _| {
+                            if operation_names.insert(k.clone()) {
+                                true
+                            } else {
+                                duplicates.insert(k.clone());
+                                false
+                            }
+                        });
+                    }
+                    members.push(part_type);
+                }
                 merge_shapes(&mut fields, next, &part.span)?;
             }
-            Type::Record(fields)
+            if contract {
+                if let Some(Type::Record(methods)) = fields.get_mut("__methods") {
+                    methods.retain(|k, _| !duplicates.contains(k));
+                }
+                Type::Intersection(members, Box::new(Type::OpenRecord(fields)))
+            } else {
+                Type::OpenRecord(fields)
+            }
         }
-        TypeForm::List(t) => Type::List(Box::new(resolve(t, aliases, cache, visiting)?)),
-        TypeForm::Record(fields) => Type::Record(
+        TypeForm::List(t) => Type::List(Box::new(recurse(t, cache, visiting)?)),
+        TypeForm::Record(fields) | TypeForm::OpenRecord(fields) => {
+            let fields = fields
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), recurse(v, cache, visiting)?)))
+                .collect::<Result<_>>()?;
+            if matches!(a.form, TypeForm::OpenRecord(_)) {
+                Type::OpenRecord(fields)
+            } else {
+                Type::Record(fields)
+            }
+        }
+        TypeForm::Value(inner) => {
+            let ty = recurse(inner, cache, visiting)?;
+            if matches!(
+                ty,
+                Type::Contract(..) | Type::Applied(..) | Type::Recursive(..)
+            ) && (ty.contract_id().is_some() || matches!(ty, Type::Recursive(..)))
+            {
+                let name = match &inner.form {
+                    TypeForm::Name(n) => n.as_str(),
+                    TypeForm::Apply(k, _) => k.name.as_str(),
+                    _ => "interface",
+                };
+                return Err(Error::at(
+                    a.span.clone(),
+                    format!("use dyn {name} when an interface is a value type"),
+                ));
+            }
+            ty
+        }
+        TypeForm::Contract(id, inner) => {
+            Type::Contract(id.clone(), Box::new(recurse(inner, cache, visiting)?))
+        }
+        TypeForm::View(inner) => {
+            let contract = recurse(inner, cache, visiting)?;
+            let name = match &inner.form {
+                TypeForm::Name(n) => n.clone(),
+                TypeForm::Apply(..) => contract.to_string(),
+                _ => return Err(Error::at(a.span.clone(), "dyn requires an interface")),
+            };
+            if contract.contract_id().is_none() && !matches!(contract, Type::Recursive(..)) {
+                return Err(Error::at(a.span.clone(), "dyn requires an interface"));
+            }
+            Type::View(name, Box::new(contract))
+        }
+        TypeForm::Struct(fields) => Type::Record(
             fields
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), resolve(v, aliases, cache, visiting)?)))
+                .map(|(k, v)| Ok((k.clone(), recurse(v, cache, visiting)?)))
                 .collect::<Result<_>>()?,
         ),
+        TypeForm::Nominal(declaration) => {
+            let NominalDecl {
+                id,
+                name,
+                owner,
+                source,
+                data,
+                blocks,
+                extensions,
+            } = declaration.as_ref();
+            let data = recurse(data, cache, visiting)?;
+            if let Type::Enum(ty) = &data
+                && let Some((variant, _)) = ty
+                    .variants
+                    .iter()
+                    .find(|(_, fs)| fs.contains_key("__methods"))
+            {
+                return Err(Error::at(
+                    a.span.clone(),
+                    format!(
+                        "{}::{variant} declares __methods, which conflicts with its method table",
+                        ty.name
+                    ),
+                ));
+            }
+            let mut method_scope = scope.clone();
+            method_scope.insert(name.clone(), Type::Receiver);
+            let mut methods = Types::new();
+            let mut inherited = Vec::new();
+            for block in blocks {
+                let mut required = Types::new();
+                if let Some(key) = &block.contract {
+                    let contract = resolve_name(&key.name, &key.span, aliases, cache, visiting)?;
+                    if contract.contract_id().is_none() {
+                        return Err(Error::at(key.span.clone(), "impl requires an interface"));
+                    }
+                    required = nominal::requirements(&contract);
+                }
+                for method in &block.methods {
+                    let sig = if let Some(sig) = required.remove(&method.key.name) {
+                        sig
+                    } else {
+                        resolve_scoped(
+                            &interfaces::method_annotation(method),
+                            aliases,
+                            cache,
+                            visiting,
+                            &method_scope,
+                            enclosing,
+                        )?
+                    };
+                    let qualifier = block
+                        .contract
+                        .as_ref()
+                        .and_then(|k| cache.get(&k.name))
+                        .and_then(Type::contract_id);
+                    let slot = nominal::slot(qualifier, &method.key.name);
+                    if methods.insert(slot, sig).is_some() {
+                        return Err(Error::at(
+                            method.key.span.clone(),
+                            format!("duplicate implementation of {}", method.key.name),
+                        ));
+                    }
+                }
+                if let Some(info) = block
+                    .contract
+                    .as_ref()
+                    .and_then(|c| cache.get(&c.name))
+                    .and_then(Type::contract_info)
+                {
+                    inherited.extend(
+                        required
+                            .into_iter()
+                            .filter(|(name, _)| info.defaults.contains(name))
+                            .map(|(k, v)| (info.id.clone(), k, v)),
+                    );
+                }
+            }
+            let mut providers = BTreeMap::new();
+            for (slot, (ty, path)) in extensions {
+                if methods.insert(slot.clone(), ty.clone()).is_some() {
+                    return Err(Error::at(
+                        a.span.clone(),
+                        format!("duplicate implementation of {slot}"),
+                    ));
+                }
+                providers.insert(slot.clone(), path.clone());
+            }
+            for (contract, key, ty) in inherited {
+                if !methods.contains_key(&nominal::slot(None, &key)) {
+                    methods
+                        .entry(nominal::slot(Some(&contract), &key))
+                        .or_insert(ty);
+                }
+            }
+            Type::Named(Box::new(NamedType {
+                id: id.clone(),
+                name: name.clone(),
+                owner: owner.clone(),
+                source: source.clone(),
+                providers,
+                data,
+                methods,
+            }))
+        }
         TypeForm::Enum(decl) => Type::Enum(EnumType {
             id: decl.id.clone(),
             name: decl.name.clone(),
@@ -100,40 +294,131 @@ fn resolve(
                 .map(|(tag, fields)| {
                     let types = fields
                         .iter()
-                        .map(|(name, field)| {
-                            Ok((name.clone(), resolve(field, aliases, cache, visiting)?))
-                        })
+                        .map(|(name, field)| Ok((name.clone(), recurse(field, cache, visiting)?)))
                         .collect::<Result<_>>()?;
                     Ok((tag.clone(), types))
                 })
                 .collect::<Result<_>>()?,
         }),
-        TypeForm::Name(n) => match n.as_str() {
-            "Int" => Type::Int,
-            "Bool" => Type::Bool,
-            "String" => Type::String,
-            "Path" => Type::Path,
-            "Dyn" => Type::Dyn,
-            _ => {
-                if let Some(t) = cache.get(n) {
-                    return Ok(t.clone());
-                }
-                let def = aliases
-                    .get(n)
-                    .ok_or_else(|| Error::at(a.span.clone(), format!("unknown type {n}")))?;
-                if !visiting.insert(n.clone()) {
-                    return Err(Error::at(
-                        a.span.clone(),
-                        format!("cyclic type alias or enum {n}"),
-                    ));
-                }
-                let ty = resolve(def, aliases, cache, visiting)?;
-                visiting.remove(n);
-                cache.insert(n.clone(), ty.clone());
-                ty
+        TypeForm::Name(n) => {
+            if let Some(t) = scope.get(n) {
+                return Ok(t.clone());
             }
-        },
+            let ty = resolve_name(n, &a.span, aliases, cache, visiting)?;
+            if matches!(ty, Type::Template(..)) {
+                return Err(Error::at(
+                    a.span.clone(),
+                    format!("missing type arguments for {n}"),
+                ));
+            }
+            ty
+        }
+        TypeForm::Apply(key, args) => {
+            let args = args
+                .iter()
+                .map(|t| recurse(t, cache, visiting))
+                .collect::<Result<Vec<_>>>()?;
+            if let Some((name, count)) = enclosing
+                && name == key.name
+            {
+                generics::arity(count, args.len(), &a.span)?;
+                Type::Recursive(name.into(), args)
+            } else {
+                let schema = resolve_name(&key.name, &key.span, aliases, cache, visiting)?;
+                generics::apply(&schema, args, &a.span)?
+            }
+        }
+        TypeForm::Template(key, ps, body) => {
+            let ids = generics::parameter_ids(ps);
+            let (local, bounds) = bound_scope(ps, aliases, cache, visiting, scope)?;
+            let body = resolve_scoped(
+                body,
+                aliases,
+                cache,
+                visiting,
+                &local,
+                Some((&key.name, ps.len())),
+            )?;
+            Type::Template(
+                key.name.clone(),
+                ids,
+                Box::new(generics::constrained(bounds, body)),
+            )
+        }
+        TypeForm::Poly(ps, body) => {
+            let ids = generics::parameter_ids(ps);
+            let (local, bounds) = bound_scope(ps, aliases, cache, visiting, scope)?;
+            generics::poly(
+                &ids,
+                generics::constrained(
+                    bounds,
+                    resolve_scoped(body, aliases, cache, visiting, &local, enclosing)?,
+                ),
+            )
+        }
     })
+}
+
+fn bound_scope(
+    params: &[TypeParameter],
+    aliases: &Aliases,
+    cache: &mut Types,
+    visiting: &mut BTreeSet<String>,
+    scope: &Types,
+) -> Result<(Types, Types)> {
+    let mut local = scope.clone();
+    let mut bounds = Types::new();
+    let ids = generics::parameter_ids(params);
+    generics::bind(&mut local, &ids);
+    for (p, id) in params.iter().zip(ids) {
+        if let Some(a) = &p.bound {
+            let annotation = if matches!(a.form, TypeForm::Intersection(_)) {
+                a.clone()
+            } else {
+                Annotation {
+                    span: a.span.clone(),
+                    form: TypeForm::View(Box::new(a.clone())),
+                }
+            };
+            let bound = resolve_scoped(&annotation, aliases, cache, visiting, &local, None)?;
+            bounds.insert(id.clone(), bound.clone());
+            local.insert(p.name.clone(), Type::Bound(id, Box::new(bound)));
+        }
+    }
+    Ok((local, bounds))
+}
+fn resolve_name(
+    name: &str,
+    span: &Span,
+    aliases: &Aliases,
+    cache: &mut Types,
+    visiting: &mut BTreeSet<String>,
+) -> Result<Type> {
+    match name {
+        "Int" => Ok(Type::Int),
+        "Bool" => Ok(Type::Bool),
+        "String" => Ok(Type::String),
+        "Path" => Ok(Type::Path),
+        "Dyn" => Ok(Type::Dyn),
+        _ => {
+            if let Some(t) = cache.get(name) {
+                return Ok(t.clone());
+            }
+            let def = aliases
+                .get(name)
+                .ok_or_else(|| Error::at(span.clone(), format!("unknown type {name}")))?;
+            if !visiting.insert(name.into()) {
+                return Err(Error::at(
+                    span.clone(),
+                    format!("cyclic type alias or enum {name}"),
+                ));
+            }
+            let ty = resolve(def, aliases, cache, visiting)?;
+            visiting.remove(name);
+            cache.insert(name.into(), ty.clone());
+            Ok(ty)
+        }
+    }
 }
 
 pub(crate) fn accepts(expected: &Type, actual: &Type) -> bool {
@@ -147,8 +432,43 @@ pub fn satisfies(expected: &Type, actual: &Type) -> bool {
     compare(expected, actual, true, true)
 }
 fn compare(expected: &Type, actual: &Type, check_receivers: bool, strict: bool) -> bool {
-    let fits = |e: &Type, a: &Type| compare(e, a, check_receivers, strict);
+    compare_inner(expected, actual, check_receivers, strict, &[])
+}
+fn compare_inner(
+    expected: &Type,
+    actual: &Type,
+    check_receivers: bool,
+    strict: bool,
+    seen: &[(Type, Type)],
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let fits = |e: &Type, a: &Type| compare_inner(e, a, check_receivers, strict, seen);
     match (expected, actual) {
+        (Type::Object(id, a), Type::Object(other, b)) => id == other && a == b,
+        (Type::Named(n), Type::Named(m)) => n.id == m.id,
+        (Type::Object(..) | Type::Named(_), _) => false,
+        (Type::Intersection(parts, _), _) => parts.iter().all(|p| fits(p, actual)),
+        (_, Type::Intersection(parts, body)) => {
+            parts.iter().any(|p| fits(expected, p)) || fits(expected, body)
+        }
+        (Type::Constraints(bs, a), Type::Constraints(cs, b)) => bs == cs && fits(a, b),
+        (Type::Contract(info, body), Type::Named(n)) => {
+            fits(body, &Type::Record(n.contract_fields(&info.id)))
+        }
+        (Type::Contract(_, body), _) => fits(body, actual),
+        (_, Type::Contract(_, body)) => fits(expected, body),
+        (Type::View(_, body), Type::Named(_)) => fits(body, actual),
+        (Type::View(_, shape), _) => fits(shape, actual),
+        (_, Type::Object(_, data) | Type::View(_, data) | Type::Bound(_, data)) => {
+            fits(expected, data)
+        }
+        (_, Type::Named(n)) => fits(expected, &Type::Record(n.fields())),
+        (Type::Record(_), Type::Enum(e)) => fits(expected, &Type::Record(e.common_fields())),
+        (Type::OpenRecord(_), _) | (_, Type::OpenRecord(_)) => {
+            fits(&shape(expected), &shape(actual))
+        }
         (Type::Dyn | Type::Receiver, _) | (_, Type::Receiver) => true,
         (_, Type::Dyn) => !strict,
         (
@@ -201,12 +521,58 @@ fn compare(expected: &Type, actual: &Type, check_receivers: bool, strict: bool) 
                 // A foreign method must accept its own containing record as self.
                 // Its self-relative method slots were already compared above.
                 return expected_methods.keys().all(|k| match methods.get(k) {
-                    Some(Type::Function(receiver, _)) => compare(receiver, actual, false, strict),
+                    Some(Type::Function(receiver, _)) => {
+                        compare_inner(receiver, actual, false, strict, seen)
+                    }
                     _ => true,
                 });
             }
             true
         }),
+        (Type::Template(_, ps, _), Type::Template(_, qs, _)) if ps.len() == qs.len() => {
+            let args: Vec<_> = ps.iter().cloned().map(Type::Param).collect();
+            let Type::Template(_, _, left) = expected else {
+                unreachable!()
+            };
+            let Type::Template(_, _, right) = actual else {
+                unreachable!()
+            };
+            let vars = qs.iter().cloned().zip(args).collect();
+            fits(left, &generics::substitute(right, &vars))
+        }
+        (Type::Recursive(_, xs), Type::Recursive(_, ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| generics::equivalent(x, y))
+        }
+        (Type::Applied(a, xs), Type::Applied(b, ys)) if generics::expanded_before(a, b, seen) => {
+            // A type-changing recursive edge can grow its arguments forever.
+            // Compare the templates parametrically at this edge instead.
+            xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| generics::equivalent(x, y))
+                && fits(a, b)
+        }
+        (Type::Applied(..), _) | (_, Type::Applied(..)) => {
+            let pair = (expected.clone(), actual.clone());
+            if seen.contains(&pair) {
+                return true;
+            }
+            let mut seen = seen.to_vec();
+            seen.push(pair);
+            compare_inner(
+                &generics::shape(expected),
+                &generics::shape(actual),
+                check_receivers,
+                strict,
+                &seen,
+            )
+        }
+        (Type::Poly(a, x), Type::Poly(b, y)) if a.len() == b.len() => {
+            let vars = b
+                .iter()
+                .cloned()
+                .zip(a.iter().cloned().map(Type::Param))
+                .collect();
+            fits(x, &generics::substitute(y, &vars))
+        }
         (Type::List(a), Type::List(b)) => fits(a, b),
         (Type::Function(a, r), Type::Function(b, s)) => fits(b, a) && fits(r, s),
         _ => actual == expected,
@@ -214,13 +580,23 @@ fn compare(expected: &Type, actual: &Type, check_receivers: bool, strict: bool) 
 }
 
 fn interpolatable(ty: &Type) -> bool {
+    interpolation_type(ty, &[])
+}
+fn interpolation_type(ty: &Type, seen: &[&Type]) -> bool {
     match ty {
+        Type::Applied(schema, _) if !seen.contains(&schema.as_ref()) => {
+            let mut active = seen.to_vec();
+            active.push(schema);
+            interpolation_type(&generics::shape(ty), &active)
+        }
         Type::String | Type::Path | Type::Dyn => true,
-        Type::Record(fields) => match fields.get("__toString") {
-            Some(Type::Function(_, ret)) => interpolatable(ret),
+        Type::Record(fields) | Type::OpenRecord(fields) => match fields.get("__toString") {
+            Some(Type::Function(_, ret)) => interpolation_type(ret, seen),
             Some(Type::Dyn) => true,
             Some(_) => false,
-            None => fields.get("outPath").is_some_and(interpolatable),
+            None => fields
+                .get("outPath")
+                .is_some_and(|t| interpolation_type(t, seen)),
         },
         _ => false,
     }
@@ -240,6 +616,18 @@ fn expect(ty: &Type, v: &Value, span: &Span) -> Result<()> {
 fn call_result(fun: &Type, arg: &Type, fun_span: &Span, arg_span: &Span) -> Result<Type> {
     match fun {
         Type::Function(t, r) if accepts(t, arg) => Ok(r.as_ref().clone()),
+        Type::Function(t, _)
+            if let Type::Object(expected, _) = t.as_ref()
+                && let Type::Object(actual, _) = arg
+                && actual != expected =>
+        {
+            Err(Error::at(
+                arg_span.clone(),
+                format!(
+                    "expected the concrete receiver from {expected}, found a different literal at {actual}"
+                ),
+            ))
+        }
         Type::Function(t, _) => Err(Error::at(
             arg_span.clone(),
             format!("expected {t}, found {arg}"),
@@ -254,6 +642,10 @@ fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
         Ok(a.clone())
     } else if *a == Type::Dyn || *b == Type::Dyn {
         Ok(Type::Dyn)
+    } else if matches!(a, Type::Applied(..) | Type::OpenRecord(_)) && accepts(a, b) {
+        Ok(a.clone())
+    } else if matches!(b, Type::Applied(..) | Type::OpenRecord(_)) && accepts(b, a) {
+        Ok(b.clone())
     } else if let (Type::List(x), Type::List(y)) = (a, b) {
         Ok(Type::List(Box::new(join(x, y, span)?)))
     } else {
@@ -265,7 +657,67 @@ fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
 }
 
 fn guard(value: &str, ty: &Type, label: &str) -> String {
+    guard_in(value, ty, label, &BTreeMap::new(), None, 0)
+}
+
+fn guard_in(
+    value: &str,
+    ty: &Type,
+    label: &str,
+    vars: &BTreeMap<String, String>,
+    recursive: Option<&str>,
+    depth: usize,
+) -> String {
+    let nested = |v: &str, t: &Type, l: &str| guard_in(v, t, l, vars, recursive, depth);
     let (test, body) = match ty {
+        Type::Bound(id, shape) => {
+            return vars.get(id).map_or_else(
+                || nested(value, shape, label),
+                |g| format!("({g} ({value}))"),
+            );
+        }
+        Type::Intersection(_, shape)
+        | Type::Constraints(_, shape)
+        | Type::Contract(_, shape)
+        | Type::Object(_, shape)
+        | Type::View(_, shape) => return nested(value, shape, label),
+        Type::Named(n) => return nested(value, &n.data, label),
+        Type::Applied(template, args) => {
+            let Type::Template(_, params, body) = template.as_ref() else {
+                unreachable!()
+            };
+            let check = format!("yaxCheck{depth}");
+            let names = (0..params.len())
+                .map(|i| format!("yaxGuard{depth}_{i}"))
+                .collect::<Vec<_>>();
+            let local = params.iter().cloned().zip(names.iter().cloned()).collect();
+            let body = guard_in("item", body, label, &local, Some(&check), depth + 1);
+            let args = args
+                .iter()
+                .map(|t| format!("(arg: {})", nested("arg", t, label)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return format!(
+                "(let {check} = {}: item: {body}; in {check} {args} ({value}))",
+                names.join(": ")
+            );
+        }
+        Type::Recursive(_, args) => {
+            let check = recursive.expect("recursive type within its interface template");
+            let args = args
+                .iter()
+                .map(|t| format!("(arg: {})", nested("arg", t, label)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return format!("({check} {args} ({value}))");
+        }
+        Type::Poly(_, body) => return nested(value, body, label),
+        Type::Param(p) => {
+            return vars
+                .get(p)
+                .map_or_else(|| value.into(), |g| format!("({g} ({value}))"));
+        }
+        Type::Template(..) => unreachable!("a template requires type arguments"),
         Type::Dyn | Type::Receiver => return value.into(),
         Type::Unit => ("isNull", "v".into()),
         Type::Int => ("isInt", "v".into()),
@@ -276,7 +728,7 @@ fn guard(value: &str, ty: &Type, label: &str) -> String {
             "isList",
             format!(
                 "builtins.map (item: {}) v",
-                guard("item", item, &format!("{label}[]"))
+                nested("item", item, &format!("{label}[]"))
             ),
         ),
         Type::Pattern {
@@ -287,7 +739,7 @@ fn guard(value: &str, ty: &Type, label: &str) -> String {
             let mut out = "v".to_owned();
             for (key, ty) in fields {
                 let name = quote(key);
-                let checked = guard(&format!("v.{name}"), ty, &format!("{label}.{key}"));
+                let checked = nested(&format!("v.{name}"), ty, &format!("{label}.{key}"));
                 let update = format!("{{ {name} = {checked}; }}");
                 if optional.contains(key) {
                     out.push_str(&format!(" // (if v ? {name} then {update} else {{}})"));
@@ -297,13 +749,13 @@ fn guard(value: &str, ty: &Type, label: &str) -> String {
             }
             ("isAttrs", out)
         }
-        Type::Record(fields) => {
+        Type::Record(fields) | Type::OpenRecord(fields) => {
             let mut out = String::from("v // { ");
             for (k, t) in fields {
                 let field = format!("{label}.{k}");
                 let missing = quote(&format!("{field}: missing required field"));
                 let access = format!("(v.{} or (throw {missing}))", quote(k));
-                out.push_str(&format!("{} = {}; ", quote(k), guard(&access, t, &field)));
+                out.push_str(&format!("{} = {}; ", quote(k), nested(&access, t, &field)));
             }
             out.push('}');
             ("isAttrs", out)
@@ -311,7 +763,7 @@ fn guard(value: &str, ty: &Type, label: &str) -> String {
         Type::Enum(ty) => {
             let mut cases = String::new();
             for (tag, fields) in &ty.variants {
-                let variant = guard(
+                let variant = nested(
                     "v",
                     &Type::Record(fields.clone()),
                     &format!("{label}.{tag}"),
@@ -325,13 +777,49 @@ fn guard(value: &str, ty: &Type, label: &str) -> String {
             )
         }
         Type::Function(arg, result) => {
-            let argument = guard("arg", arg, &format!("{label} argument"));
-            let body = guard(
+            let argument = nested("arg", arg, &format!("{label} argument"));
+            let body = nested(
                 &format!("(v {argument})"),
                 result,
                 &format!("{label} result"),
             );
-            ("isFunction", format!("(arg: {body})"))
+            let wrapper = if let Type::Pattern {
+                fields,
+                optional,
+                open,
+            } = arg.as_ref()
+            {
+                // Specialization must preserve the Nix formals inspected by callPackage.
+                let mut names: Vec<_> = fields
+                    .keys()
+                    .map(|k| {
+                        if optional.contains(k) {
+                            format!("{k} ? null")
+                        } else {
+                            k.clone()
+                        }
+                    })
+                    .collect();
+                if *open {
+                    names.push("...".into());
+                }
+                let fresh = |prefix: &str| {
+                    let mut name = prefix.to_string();
+                    while fields.contains_key(&name) {
+                        name.push('\'');
+                    }
+                    name
+                };
+                let checked = fresh("yaxCheckedCall");
+                let args = fresh("yaxSuppliedArgs");
+                format!(
+                    "(let {checked} = arg: {body}; in {args}@{{ {} }}: {checked} {args})",
+                    names.join(", ")
+                )
+            } else {
+                format!("(arg: {body})")
+            };
+            ("isFunction", wrapper)
         }
     };
     let message = quote(&format!("{label}: expected {ty}"));
@@ -357,7 +845,9 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
             names.insert(("__findFile", Access::Value));
             names.insert(("__nixPath", Access::Value));
         }
-        ImportLookup(value) => free_variables(value, names),
+        Generic(_, value) | Specialize(value, _) | ImportLookup(value) => {
+            free_variables(value, names)
+        }
         Lambda(param, body) => {
             let mut inner = BTreeSet::new();
             free_variables(body, &mut inner);
@@ -447,7 +937,9 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
             };
             names.insert((name, access));
         }
-        Cast(x, _) | Select(x, _) | Method(x, _, _) => free_variables(x, names),
+        Qualified(_, _, _, x) | Cast(x, _) | Select(x, _) | Method(x, _, _) => {
+            free_variables(x, names)
+        }
         Unit | Int(_) | Bool(_) | String(_) | Path(_) | Import(_) => {}
     }
 }
@@ -498,11 +990,83 @@ fn binding_order(bindings: &[(String, Expr)]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
+pub(crate) fn interface_defaults<'a>(
+    file: &File,
+    imports: impl Iterator<Item = &'a String>,
+) -> Result<Defaults> {
+    let mut defaults: Defaults = imports
+        .map(|name| (name.clone(), Default::default()))
+        .collect();
+    let mut supersedes = BTreeMap::new();
+    for name in file.interfaces.keys() {
+        interfaces::inherit_defaults(
+            name,
+            &file.interfaces,
+            &mut defaults,
+            &mut BTreeSet::new(),
+            &mut supersedes,
+        )?;
+    }
+    Ok(defaults)
+}
+
+fn contract_info(
+    c: &crate::modules::Context,
+    path: &Path,
+    name: &str,
+    defaults: &Defaults,
+) -> ContractInfo {
+    ContractInfo {
+        id: c.enum_id(path, name),
+        name: name.into(),
+        owner: c.instance.clone(),
+        source: c
+            .root
+            .as_ref()
+            .and_then(|r| path.strip_prefix(r).ok())
+            .unwrap_or(path)
+            .into(),
+        defaults: defaults
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|(_, origins)| origins.len() == 1)
+            .map(|(k, _)| k.clone())
+            .collect(),
+    }
+}
 fn definitions(file: &File, path: &Path, context: &crate::modules::Context) -> Aliases {
     let mut definitions = file.aliases.clone();
     for (name, annotation) in &mut definitions {
+        let id = context.enum_id(path, name);
         if let TypeForm::Enum(decl) = &mut annotation.form {
-            decl.id = context.enum_id(path, name);
+            decl.id = id.clone();
+        }
+        let blocks: Vec<_> = file
+            .implementations
+            .iter()
+            .filter(|i| i.target.name == *name)
+            .cloned()
+            .collect();
+        let extensions = context.extensions.get(&id).cloned().unwrap_or_default();
+        if matches!(annotation.form, TypeForm::Struct(_))
+            || ((!blocks.is_empty() || context.extensions.contains_key(&id))
+                && matches!(annotation.form, TypeForm::Enum(_)))
+        {
+            annotation.form = TypeForm::Nominal(Box::new(NominalDecl {
+                id,
+                owner: context.instance.clone(),
+                source: context
+                    .root
+                    .as_ref()
+                    .and_then(|r| path.strip_prefix(r).ok())
+                    .unwrap_or(path)
+                    .to_owned(),
+                name: name.clone(),
+                data: annotation.clone(),
+                blocks,
+                extensions,
+            }));
         }
     }
     definitions
@@ -515,8 +1079,12 @@ pub fn declared_types(
     mut imported: Types,
 ) -> Result<Types> {
     let mut definitions = definitions(file, path, context);
+    let defaults = interface_defaults(file, imported.keys())?;
     for (name, interface) in &file.interfaces {
-        definitions.insert(name.clone(), interface_annotation(interface));
+        definitions.insert(
+            name.clone(),
+            interface_annotation(interface, contract_info(context, path, name, &defaults)),
+        );
     }
     for (name, def) in &definitions {
         let ty = resolve(def, &definitions, &mut imported, &mut BTreeSet::new())?;
@@ -588,7 +1156,14 @@ pub struct SourceFile<'a> {
     pub text: &'a str,
     pub path: &'a Path,
 }
+pub struct Compiled {
+    pub value: Value,
+    pub outputs: Option<String>,
+    pub methods: Option<String>,
+    pub method_sources: BTreeSet<PathBuf>,
+}
 pub struct Checker<'a> {
+    method_sources: BTreeSet<PathBuf>,
     pub file: &'a File,
     pub source: &'a str,
     pub path: &'a Path,
@@ -596,11 +1171,11 @@ pub struct Checker<'a> {
     pub import: &'a mut Importer<'a>,
     definitions: Aliases,
     aliases: Types,
+    type_scope: Types,
     defaults: Defaults,
     compiled_defaults: BTreeMap<usize, (String, BTreeSet<usize>)>,
     referenced_defaults: BTreeSet<usize>,
     local_defaults: bool,
-    default_receivers: BTreeMap<usize, Type>,
     report_type: &'a mut ReportType<'a>,
     outputs_body: Option<Span>,
     outputs_helper: Option<String>,
@@ -617,7 +1192,7 @@ impl<'a> Checker<'a> {
         import: &'a mut Importer<'a>,
         context: &'a crate::modules::Context,
         imported: Types,
-    ) -> Result<(Value, Option<String>)> {
+    ) -> Result<Compiled> {
         let SourceFile {
             syntax: file,
             text: source,
@@ -639,24 +1214,24 @@ impl<'a> Checker<'a> {
             None
         };
         let mut definitions = definitions(file, path, context);
-        let mut defaults = Defaults::new();
-        for (name, ty) in &imported {
-            if matches!(ty, Type::Record(_)) {
-                defaults.insert(name.clone(), Default::default());
-            }
-        }
-        let mut supersedes = BTreeMap::new();
+        let imported_interfaces = imported
+            .iter()
+            .filter(|(_, t)| {
+                matches!(
+                    t,
+                    Type::Contract(..) | Type::Record(_) | Type::OpenRecord(_) | Type::Template(..)
+                )
+            })
+            .map(|(n, _)| n);
+        let defaults = interface_defaults(file, imported_interfaces)?;
         for (name, interface) in &file.interfaces {
-            interfaces::inherit_defaults(
-                name,
-                &file.interfaces,
-                &mut defaults,
-                &mut BTreeSet::new(),
-                &mut supersedes,
-            )?;
-            definitions.insert(name.clone(), interface_annotation(interface));
+            definitions.insert(
+                name.clone(),
+                interface_annotation(interface, contract_info(context, path, name, &defaults)),
+            );
         }
         let mut c = Self {
+            method_sources: BTreeSet::new(),
             file,
             source,
             path,
@@ -668,6 +1243,7 @@ impl<'a> Checker<'a> {
             report_type,
             definitions,
             aliases: imported,
+            type_scope: Types::new(),
             context,
             input_body: if path.file_name().is_some_and(|n| n == "package.yax") {
                 output_lambda(&file.body)
@@ -678,25 +1254,35 @@ impl<'a> Checker<'a> {
             compiled_defaults: BTreeMap::new(),
             referenced_defaults: BTreeSet::new(),
             local_defaults: false,
-            default_receivers: BTreeMap::new(),
         };
         for (name, def) in &c.definitions {
             let ty = resolve(def, &c.definitions, &mut c.aliases, &mut BTreeSet::new())?;
             c.aliases.insert(name.clone(), ty);
         }
+        for (name, annotation) in &file.aliases {
+            (c.report_type)(&annotation.span, &c.aliases[name]);
+        }
         c.check_defaults()?;
+        let methods = c.compile_impls()?;
         // Nix requires flake.nix to remain a literal attribute set.
         c.local_defaults = is_flake;
         let mut value = c.expr(&file.body, &Types::new())?;
         value.nix = c.with_defaults(value.nix, &c.referenced_defaults);
-        Ok((value, c.outputs_helper))
+        Ok(Compiled {
+            value,
+            outputs: c.outputs_helper,
+            methods,
+            method_sources: c.method_sources,
+        })
     }
     fn annotation(&mut self, a: &Annotation) -> Result<Type> {
-        resolve(
+        resolve_scoped(
             a,
             &self.definitions,
             &mut self.aliases,
             &mut BTreeSet::new(),
+            &self.type_scope,
+            None,
         )
     }
     fn label(&self, span: &Span, name: &str) -> String {
@@ -710,11 +1296,36 @@ impl<'a> Checker<'a> {
             self.path.file_name().unwrap().to_string_lossy()
         )
     }
-    fn record_fields(&mut self, fields: &Fields, env: &Types) -> Result<(Types, String)> {
+    fn record_fields(
+        &mut self,
+        fields: &Fields,
+        env: &Types,
+        expected: Option<&Type>,
+    ) -> Result<(Types, String)> {
         let mut types = BTreeMap::new();
         let mut out = String::new();
         for (keys, expr) in fields {
-            let v = self.expr(expr, env)?;
+            let mut want = expected.cloned();
+            for key in keys {
+                want = want.and_then(|ty| match shape(&ty).as_ref() {
+                    Type::Record(fs) => fs.get(&key.name).cloned(),
+                    _ => None,
+                });
+            }
+            let v = self.expr_expected(expr, env, want.as_ref())?;
+            if let Some(want) = want
+                && !accepts(&want, &v.ty)
+                && !matches!(want, Type::Param(_) | Type::Bound(..))
+            {
+                return Err(Error::at(
+                    expr.span.clone(),
+                    format!(
+                        "field {}: expected {want}, found {}",
+                        keys.last().unwrap().name,
+                        v.ty
+                    ),
+                ));
+            }
             let mut branch = &mut types;
             for k in &keys[..keys.len() - 1] {
                 let t = branch
@@ -748,8 +1359,50 @@ impl<'a> Checker<'a> {
         Ok((types, out))
     }
     fn expr(&mut self, e: &Expr, env: &Types) -> Result<Value> {
+        self.expr_expected(e, env, None)
+    }
+    fn expr_expected(&mut self, e: &Expr, env: &Types, expected: Option<&Type>) -> Result<Value> {
         use Form::*;
         let (ty, nix) = match &e.form {
+            Generic(params, inner) => {
+                let ids = generics::parameter_ids(params);
+                let outer = self.type_scope.clone();
+                let (local, bounds) = bound_scope(
+                    params,
+                    &self.definitions,
+                    &mut self.aliases,
+                    &mut BTreeSet::new(),
+                    &outer,
+                )?;
+                self.type_scope = local;
+                let value = self.expr(inner, env)?;
+                self.type_scope = outer;
+                (
+                    generics::poly(&ids, generics::constrained(bounds, value.ty)),
+                    value.nix,
+                )
+            }
+            Specialize(inner, args) => {
+                let v = self.expr(inner, env)?;
+                let Type::Poly(params, body) = &v.ty else {
+                    return Err(Error::at(inner.span.clone(), "expected a generic function"));
+                };
+                generics::arity(params.len(), args.len(), &e.span)?;
+                let vars = params
+                    .iter()
+                    .cloned()
+                    .zip(
+                        args.iter()
+                            .map(|a| self.annotation(a))
+                            .collect::<Result<Vec<_>>>()?,
+                    )
+                    .collect();
+                generics::check_bounds(body, &vars, &e.span)?;
+                let ty = generics::substitute(body, &vars);
+                let code = self.specialized_code(&v.nix, body, &vars, &e.span)?;
+                let nix = guard(&code, &ty, &self.label(&inner.span, "type application"));
+                (ty, nix)
+            }
             Unit => (Type::Unit, "null".into()),
             Int(n) => (
                 Type::Int,
@@ -815,7 +1468,11 @@ impl<'a> Checker<'a> {
                 let mut ty = None;
                 let mut nix = Vec::new();
                 for item in items {
-                    let v = self.expr(item, env)?;
+                    let item_type = match expected {
+                        Some(Type::List(t)) => Some(t.as_ref()),
+                        _ => None,
+                    };
+                    let v = self.expr_expected(item, env, item_type)?;
                     ty = Some(match ty {
                         None => v.ty,
                         Some(t) => join(&t, &v.ty, &item.span)?,
@@ -827,11 +1484,17 @@ impl<'a> Checker<'a> {
                     format!("[ {} ]", nix.join(" ")),
                 )
             }
-            Record(record) => self.record(record, env, &e.span)?,
+            Record(record) => self.record(record, env, &e.span, expected)?,
             Variant(name, variant, fields) => self.variant(name, variant, fields, env)?,
+            Qualified(target, contract, key, receiver) => {
+                self.qualified(Some(target), contract, key, receiver, env)?
+            }
             Method(base, key, MethodAccess::Unbound)
                 if let Var(name) = &base.form
-                    && matches!(self.aliases.get(name), Some(Type::Enum(_))) =>
+                    && self
+                        .aliases
+                        .get(name)
+                        .is_some_and(|t| t.enum_data().is_some()) =>
             {
                 self.variant(
                     &AttributeKey {
@@ -843,8 +1506,21 @@ impl<'a> Checker<'a> {
                     env,
                 )?
             }
+            Method(base, key, MethodAccess::Unbound)
+                if let Var(name) = &base.form
+                    && !env.contains_key(name)
+                    && self
+                        .aliases
+                        .get(name)
+                        .is_some_and(|t| t.contract_id().is_some()) =>
+            {
+                return Err(Error::at(
+                    key.span.clone(),
+                    "an interface-qualified method requires a call with a receiver",
+                ));
+            }
             Method(base, key, unbound) => self.select_method(base, key, *unbound, env)?,
-            Match(target, arms) => self.match_enum(target, arms, &e.span, env)?,
+            Match(target, arms) => self.match_enum(target, arms, &e.span, env, expected)?,
             Let(bindings, body) => {
                 let mut local = env.clone();
                 let mut out = std::string::String::from("(let ");
@@ -854,11 +1530,11 @@ impl<'a> Checker<'a> {
                     out.push_str(&format!("yax_{name} = {}; ", v.nix));
                     local.insert(name.clone(), v.ty);
                 }
-                let v = self.expr(body, &local)?;
+                let v = self.expr_expected(body, &local, expected)?;
                 (v.ty, format!("{out}in {})", v.nix))
             }
             Lambda(LambdaParam::Pattern(pattern), body) => {
-                self.pattern_lambda(pattern, body, env)?
+                self.pattern_lambda(pattern, body, env, expected)?
             }
             Lookup(name) => self.lookup(name, env, &e.span)?,
             ImportLookup(path) => {
@@ -871,12 +1547,19 @@ impl<'a> Checker<'a> {
                 let arg = match &p.annotation {
                     Some(a) => self.annotation(a)?,
                     None if contextual => Type::Record(self.context.input_types()),
-                    None => Type::Dyn,
+                    None => match expected {
+                        Some(Type::Function(domain, _)) => *domain.clone(),
+                        _ => Type::Dyn,
+                    },
                 };
                 (self.report_type)(&p.key.span, &arg);
                 let mut local = env.clone();
                 local.insert(n.clone(), arg.clone());
-                let v = self.expr(body, &local)?;
+                let result_context = match expected {
+                    Some(Type::Function(_, r)) => Some(r.as_ref()),
+                    _ => None,
+                };
+                let v = self.expr_expected(body, &local, result_context)?;
                 let checked = if contextual && p.annotation.is_none() {
                     "raw".into()
                 } else {
@@ -887,34 +1570,35 @@ impl<'a> Checker<'a> {
                     format!("(raw: let yax_{n} = {checked}; in {})", v.nix),
                 )
             }
-            Call(f, x) => {
-                let fun = self.expr(f, env)?;
-                let arg = self.expr(x, env)?;
-                if self.context.root.is_some()
-                    && let Type::Function(expected, _) = &fun.ty
-                    && let (Type::Record(required), Type::Record(actual), Form::Record(record)) =
-                        (&**expected, &arg.ty, &x.form)
-                {
-                    for (keys, value) in &record.fields {
-                        let key = &keys[0].name;
-                        if keys.len() == 1
-                            && let (Some(want), Some(got)) = (required.get(key), actual.get(key))
-                            && !accepts(want, got)
-                        {
-                            return Err(Error::at(
-                                value.span.clone(),
-                                format!("field {key}: expected {want}, found {got}"),
-                            ));
-                        }
-                    }
-                }
-                let ty = call_result(&fun.ty, &arg.ty, &f.span, &x.span)?;
-                (ty, format!("({} {})", fun.nix, arg.nix))
+            Call(f, x)
+                if let Method(base, key, MethodAccess::Unbound) = &f.form
+                    && let Var(name) = &base.form
+                    && !env.contains_key(name)
+                    && self
+                        .aliases
+                        .get(name)
+                        .is_some_and(|t| t.contract_id().is_some()) =>
+            {
+                self.qualified(
+                    None,
+                    &AttributeKey {
+                        name: name.clone(),
+                        span: base.span.clone(),
+                    },
+                    key,
+                    x,
+                    env,
+                )?
             }
+            Call(f, x) => self.call(f, x, env, &e.span)?,
             Select(base, key) => {
                 let k = &key.name;
                 let v = self.expr(base, env)?;
-                let ty = match &v.ty {
+                let data = match &v.ty {
+                    Type::Named(n) => &n.data,
+                    other => other,
+                };
+                let ty = match generics::shape(data).as_ref() {
                     Type::Dyn => Type::Dyn,
                     Type::Record(fields) => fields
                         .get(k)
@@ -931,17 +1615,19 @@ impl<'a> Checker<'a> {
                 (ty, format!("({}).{}", v.nix, quote(k)))
             }
             Cast(x, a) => {
-                let v = self.expr(x, env)?;
                 let ty = self.annotation(a)?;
-                expect(&ty, &v, &x.span)?;
+                let v = self.expr_expected(x, env, Some(&ty))?;
+                if !(matches!(ty, Type::Named(_)) && v.ty == Type::Dyn) {
+                    expect(&ty, &v, &x.span)?;
+                }
                 let code = guard(&v.nix, &ty, &self.label(&e.span, "cast"));
                 (ty, code)
             }
             If(c, a, b) => {
                 let cond = self.expr(c, env)?;
                 expect(&Type::Bool, &cond, &c.span)?;
-                let yes = self.expr(a, env)?;
-                let no = self.expr(b, env)?;
+                let yes = self.expr_expected(a, env, expected)?;
+                let no = self.expr_expected(b, env, expected)?;
                 (
                     join(&yes.ty, &no.ty, &b.span)?,
                     format!("(if {} then {} else {})", cond.nix, yes.nix, no.nix),
@@ -961,7 +1647,8 @@ impl<'a> Checker<'a> {
                 (Type::Int, format!("({} + {})", operands[0], operands[1]))
             }
         };
-        (self.report_type)(&e.span, &ty);
-        Ok(Value::new(ty, nix))
+        let value = self.adapt(Value::new(ty, nix), expected, &e.span)?;
+        (self.report_type)(&e.span, &value.ty);
+        Ok(value)
     }
 }

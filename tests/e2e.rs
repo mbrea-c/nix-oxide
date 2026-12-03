@@ -54,7 +54,7 @@ fn imports_keep_types_and_paths_when_output_moves() {
 #[test]
 fn aliases_records_lists_and_lazy_boundary_checks() {
     let w = Workspace::new();
-    w.write("policy.yax","interface Config { ports: Ports; enabled: Bool; } type Ports = List<Int>; (cfg: Config) => { inheritPorts = cfg.ports; enabled = cfg.enabled; }");
+    w.write("policy.yax","interface Config { ports: Ports; enabled: Bool; } type Ports = List<Int>; (cfg: dyn Config) => { inheritPorts = cfg.ports; enabled = cfg.enabled; }");
     ok(w.cli(&["compile", "policy.yax"]));
     let call =
         "(import ./policy.nix { ports = [ 22 false ]; enabled = true; extra = throw \"unused\"; })";
@@ -128,7 +128,7 @@ fn diagnostics_cover_parse_names_types_fields_and_cycles() {
         ("(x: { a: Int }) => x.missing", "unknown field missing"),
         (
             "((x: { a: Int }) => x.a)({ a = true; })",
-            "expected { a: Int }",
+            "field a: expected Int, found Bool",
         ),
         ("[42, true]", "incompatible types"),
         ("if 0 then 1 else 2", "expected Bool"),
@@ -252,8 +252,7 @@ fn formatter_separates_top_level_items_by_one_blank_line() {
 #[test]
 fn formatting_is_idempotent_preserves_comments_and_meaning() {
     let w = Workspace::new();
-    let src =
-        "interface Opt{ n:Int; } # options\nlet f=(x:Opt)=>x.n+1;in{# kept\nanswer=f({n=41;});}";
+    let src = "interface Opt{ n:Int; } # options\nlet f=(x:dyn Opt)=>x.n+1;in{# kept\nanswer=f({n=41;});}";
     w.write("entry.yax", src);
     fails(w.cli(&["fmt", "--check", "entry.yax"]), "needs formatting");
     let expected = ok(w.stdin(&["fmt", "-"], src.as_bytes()));
@@ -543,7 +542,7 @@ fn bare_parameters_have_the_same_application_and_nix_pattern_semantics() {
         let
           map = import ./map.nix;
           add = x: Int => y: Int => x + y;
-          both = pair: A & B => pair.x + pair.y;
+          both = pair: dyn A & dyn B => pair.x + pair.y;
           select = r: { xs: List<Int> } => r.xs;
           f = all@{ x, bump ? n => n + 1, ... } => bump(all.x);
           g = { x: Int, ... }@all => all.x + x;

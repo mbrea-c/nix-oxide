@@ -6,7 +6,7 @@
 (escape_sequence) @string.escape
 [(path) (lookup_path)] @string.special.path
 
-["type" "interface" "extends" "enum"] @keyword.type
+["type" "interface" "extends" "enum" "struct" "impl" "dyn" "for"] @keyword.type
 ["pub" "mod" "from" "let" "in" "as"] @keyword
 ["if" "then" "else" "match"] @keyword.conditional
 "import" @keyword.import
@@ -18,6 +18,8 @@
 
 (type_alias name: (identifier) @type.definition)
 (interface_declaration name: (identifier) @type.definition)
+(struct_declaration name: (identifier) @type.definition)
+(qualified_call name: (identifier) @function.method.call)
 (enum_declaration name: (identifier) @type.definition)
 (qualified_name (identifier) @type)
 (enum_variant name: (identifier) @constant)
@@ -25,6 +27,7 @@
 (variant_pattern type: (identifier) @type variant: (identifier) @constant)
 (pattern_binding (identifier) @variable.parameter)
 (constructor type: (identifier) @type)
+(compact_type_parameters) @type
 (type_name) @type
 ((type_name) @type.builtin
   (#any-of? @type.builtin "Bool" "Int" "String" "Path" "Dyn" "Self"))

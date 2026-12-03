@@ -100,8 +100,8 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
             && !previous.is_some_and(|p| selectors.contains(&p.span.start))
             && prev != "."
             && !matches!(next, "=" | "." | ":");
-        let closes_group =
-            matches!(s, "}" | ")" | "]") && groups.last().is_some_and(|&(vertical, _)| vertical);
+        let closes_group = matches!(s, "}" | ")" | "]" | ">")
+            && groups.last().is_some_and(|&(vertical, _)| vertical);
         let closes = closes_group || (s == "in" && is_keyword);
         if closes {
             indent = indent.saturating_sub(1)
@@ -193,7 +193,9 @@ fn group_widths(
             }
             ")" | "]" | "}" | ">" => {
                 if let Some((open, start, breaks, comma)) = stack.pop()
-                    && ((t.text == "]" && prev != "[") || (comma && t.text == ")") || t.text == "}")
+                    && ((t.text == "]" && prev != "[")
+                        || (comma && matches!(t.text, ")" | ">"))
+                        || t.text == "}")
                 {
                     sizes[open] = Some(if breaks == hard_breaks {
                         // A separator stays with the group. Before a closing list
@@ -391,6 +393,9 @@ fn space_between(prev: &Token, cur: &Token, selectors: &BTreeSet<usize>) -> bool
         && (needs_space(prev.text, cur.text) || (prev.kind == Kind::Path && cur.text == "."))
 }
 fn needs_space(prev: &str, cur: &str) -> bool {
+    if cur == "<" && matches!(prev, "=" | ":" | "=>" | "in" | "then" | "else" | "," | "?") {
+        return true;
+    }
     if (prev == "{" && cur == "}")
         || matches!(
             cur,

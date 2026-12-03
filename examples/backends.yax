@@ -1,0 +1,39 @@
+interface Backend {
+  name: String,
+  endpoint(self): String,
+}
+
+struct SshBackend {
+  name: String,
+  host: String,
+}
+
+impl Backend for SshBackend {
+  endpoint(self): String = self.host,
+}
+
+enum Target {
+  Local { name: String },
+  Remote { name: String, host: String },
+}
+
+impl Backend for Target {
+  endpoint(self): String = match self {
+    Target::Local { .. } => "localhost",
+    Target::Remote { host, .. } => host,
+  },
+}
+
+let
+  ssh = SshBackend {
+    name: "dev",
+    host: "dev.example.org",
+  };
+  local = Target::Local { name: "workstation" };
+  endpoints = xs: List<dyn Backend> => xs:map(b => b:endpoint());
+  keep = <T: Backend>(b: T) => b;
+in {
+  addresses: endpoints([ssh, local]),
+  host: keep(ssh).host,
+  local: local,
+}

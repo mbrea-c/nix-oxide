@@ -19,6 +19,36 @@ impl Api {
     pub fn scope_serialized_enums(&mut self, input: &str) {
         fn scope(ty: &mut Type, input: &str) {
             match ty {
+                Type::Named(n) => {
+                    n.id = format!("nix:{input}:{}", n.id);
+                    n.owner = format!("nix:{input}:{}", n.owner);
+                    scope(&mut n.data, input);
+                    for method in n.methods.values_mut() {
+                        scope(method, input);
+                    }
+                }
+                Type::Object(id, shape) => {
+                    *id = format!("nix:{input}:{id}");
+                    scope(shape, input);
+                }
+                Type::Contract(info, shape) => {
+                    info.id = format!("nix:{input}:{}", info.id);
+                    info.owner = format!("nix:{input}:{}", info.owner);
+                    scope(shape, input);
+                }
+                Type::Intersection(parts, shape) => {
+                    for part in parts {
+                        scope(part, input);
+                    }
+                    scope(shape, input);
+                }
+                Type::Constraints(bounds, shape) => {
+                    for b in bounds.values_mut() {
+                        scope(b, input);
+                    }
+                    scope(shape, input);
+                }
+                Type::View(_, shape) | Type::Bound(_, shape) => scope(shape, input),
                 Type::Enum(ty) => {
                     ty.id = format!("nix:{input}:{}", ty.id);
                     for field in ty
@@ -33,8 +63,21 @@ impl Api {
                     scope(a, input);
                     scope(r, input);
                 }
-                Type::List(item) => scope(item, input),
-                Type::Record(fields) | Type::Pattern { fields, .. } => {
+                Type::List(item) | Type::Template(_, _, item) | Type::Poly(_, item) => {
+                    scope(item, input)
+                }
+                Type::Applied(schema, args) => {
+                    scope(schema, input);
+                    for arg in args {
+                        scope(arg, input)
+                    }
+                }
+                Type::Recursive(_, args) => {
+                    for arg in args {
+                        scope(arg, input)
+                    }
+                }
+                Type::Record(fields) | Type::OpenRecord(fields) | Type::Pattern { fields, .. } => {
                     for field in fields.values_mut() {
                         scope(field, input);
                     }
@@ -61,6 +104,8 @@ pub struct Context {
     pub inputs: BTreeMap<String, Api>,
     pub originals: BTreeMap<String, Api>,
     pub instance: String,
+    pub extensions: BTreeMap<String, BTreeMap<String, (Type, PathBuf)>>,
+    pub package_roots: BTreeMap<String, PathBuf>,
     pub discovery_roots: Vec<PathBuf>,
     pub files: BTreeSet<PathBuf>,
     pub exports: BTreeMap<Vec<String>, ExportSite>,
@@ -209,6 +254,7 @@ impl Context {
             .chain(discovered.iter().cloned())
             .collect();
         self.exports.clear();
+        self.extensions.clear();
         let location = |site: &ExportSite| {
             let (line, col) = source(buffers, &site.path)
                 .ok()
@@ -266,6 +312,65 @@ impl Context {
                 self.exports.insert(segments, site);
             }
         }
+        // Value imports also belong to the package graph. Register their impls
+        // before checking any consumer, independent of traversal or import order.
+        let mut reachable = self.files.clone();
+        let mut pending: Vec<_> = reachable.iter().cloned().collect();
+        while let Some(path) = pending.pop() {
+            let source = source(buffers, &path)?;
+            let tokens = crate::parser::scan(&source)
+                .filter_map(|r| r.ok())
+                .filter(|t| t.kind != crate::parser::Kind::Comment)
+                .collect::<Vec<_>>();
+            for pair in tokens.windows(2) {
+                let [import, next] = pair else { continue };
+                if import.text != "import"
+                    || next.kind != crate::parser::Kind::Path
+                    || !next.text.ends_with(".yax")
+                {
+                    continue;
+                }
+                let Ok(target) = source_path(&path, next.text, Some(root), &next.span) else {
+                    continue;
+                };
+                if (target.is_file() || buffers.contains_key(&target))
+                    && package_root(&target) == Some(root)
+                    && reachable.insert(target.clone())
+                {
+                    pending.push(target);
+                }
+            }
+        }
+        let mut extensions = BTreeMap::<String, BTreeMap<String, (Type, PathBuf)>>::new();
+        for path in &reachable {
+            if !self.files.contains(path) && !source(buffers, path)?.contains("impl") {
+                continue;
+            }
+            let file = parse_module(buffers, path, &(0..0))?;
+            if !file
+                .implementations
+                .iter()
+                .any(|b| !file.aliases.contains_key(&b.target.name))
+            {
+                continue;
+            }
+            let imports = self.imported(&file, path, buffers, &mut BTreeSet::new())?;
+            for block in crate::check::external_impls(&file, path, self, imports)? {
+                let target = extensions.entry(block.target).or_default();
+                for (slot, ty, span) in block.methods {
+                    if target
+                        .insert(slot.clone(), (ty, path.strip_prefix(root).unwrap().into()))
+                        .is_some()
+                    {
+                        return Err(Error::at(
+                            span,
+                            format!("duplicate implementation of {slot} in {}", path.display()),
+                        ));
+                    }
+                }
+            }
+        }
+        self.extensions = extensions;
         Ok(())
     }
 

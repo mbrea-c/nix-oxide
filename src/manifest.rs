@@ -102,7 +102,9 @@ fn emit_file(
         let before = enums.len();
         for (name, declaration) in &file.aliases {
             if matches!(declaration.form, TypeForm::Enum(_))
-                || matches!(&declaration.form, TypeForm::Name(alias) if enums.contains(alias))
+                || declaration
+                    .named_alias()
+                    .is_some_and(|alias| enums.contains(alias))
             {
                 enums.insert(name.clone());
             }
@@ -111,7 +113,118 @@ fn emit_file(
             break;
         }
     }
-    emit(&file.body, path, buffers, stack, &enums, manifest)
+    let imports = file
+        .imports
+        .iter()
+        .flat_map(|i| i.names.iter().map(|k| &k.name));
+    let defaults = crate::check::interface_defaults(file, imports);
+    let mut tables = BTreeMap::<String, BTreeMap<String, usize>>::new();
+    let mut qualified = BTreeMap::new();
+    for block in &file.implementations {
+        let mut members = BTreeMap::new();
+        if let Some(contract) = &block.contract
+            && let Ok(all) = &defaults
+            && let Some(table) = all.get(&contract.name)
+        {
+            for (key, origins) in table {
+                if origins.len() == 1 {
+                    members.insert(key.clone(), *origins.first().unwrap());
+                }
+            }
+        }
+        members.extend(
+            block
+                .methods
+                .iter()
+                .map(|m| (m.key.name.clone(), m.key.span.start)),
+        );
+        let table = tables.entry(block.target.name.clone()).or_default();
+        for (name, origin) in members {
+            if let Some(contract) = &block.contract {
+                table.insert(format!("{}::{name}", contract.name), origin);
+            }
+            table.entry(name).or_insert(origin);
+        }
+    }
+    for iface in file.interfaces.values() {
+        for m in &iface.methods {
+            qualified.insert(
+                (iface.key.name.clone(), m.key.name.clone()),
+                m.params.is_empty(),
+            );
+        }
+    }
+    let declarations = Declarations {
+        enums,
+        defaults,
+        tables,
+        qualified,
+    };
+    let body = emit(&file.body, path, buffers, stack, &declarations, manifest);
+    let mut bindings = String::new();
+    for methods in file
+        .interfaces
+        .values()
+        .map(|i| &i.methods)
+        .chain(file.implementations.iter().map(|i| &i.methods))
+    {
+        for method in methods {
+            if let Some(expr) = &method.body {
+                let code = emit(expr, path, buffers, stack, &declarations, false);
+                bindings.push_str(&format!(
+                    "yaxManifestDefault{} = {}; ",
+                    method.key.span.start,
+                    method_code(method, code)
+                ));
+            }
+        }
+    }
+    if bindings.is_empty() {
+        body
+    } else {
+        format!("(let {bindings}in {body})")
+    }
+}
+
+struct Declarations {
+    tables: BTreeMap<String, BTreeMap<String, usize>>,
+    qualified: BTreeMap<(String, String), bool>,
+    enums: BTreeSet<String>,
+    defaults: Result<crate::check::Defaults>,
+}
+
+impl Declarations {
+    fn methods(&self, target: &str) -> String {
+        let Some(table) = self.tables.get(target) else {
+            return String::new();
+        };
+        let slots = table
+            .iter()
+            .map(|(name, origin)| format!("{}=yaxManifestDefault{origin};", quote(name)))
+            .collect::<String>();
+        format!("__methods={{ {slots} }}; ")
+    }
+    fn call(&self, interface: &str, key: &str, receiver: String) -> String {
+        let slot = quote(&format!("{interface}::{key}"));
+        let unit = if self.qualified.get(&(interface.into(), key.into())) == Some(&true) {
+            " null"
+        } else {
+            ""
+        };
+        format!(
+            "(let r={receiver}; f=r.__methods.{slot} or r.__methods.{}; in f r{unit})",
+            quote(key)
+        )
+    }
+}
+fn method_code(method: &Method, mut body: String) -> String {
+    if method.params.is_empty() {
+        body = format!("_: {body}");
+    }
+    for p in method.params.iter().rev() {
+        body = format!("yax_{}: {body}", p.key.name);
+    }
+    format!("yax_self: {body}")
 }
 
 fn emit(
@@ -119,11 +232,11 @@ fn emit(
     path: &Path,
     buffers: &Buffers,
     stack: &mut BTreeSet<PathBuf>,
-    enums: &BTreeSet<String>,
+    declarations: &Declarations,
     manifest: bool,
 ) -> String {
     use Form::*;
-    let mut sub = |v: &Expr| emit(v, path, buffers, stack, enums, false);
+    let mut sub = |v: &Expr| emit(v, path, buffers, stack, declarations, false);
     let fail = |why: &str| format!("(throw {})", quote(&format!("{}: {why}", path.display())));
     match &e.form {
         Unit => "null".into(),
@@ -169,8 +282,12 @@ fn emit(
             s.push_str(delim);
             s
         }
-        Variant(_, tag, fields) => {
-            let mut nix = format!("{{ __tag = {}; ", quote(&tag.name));
+        Variant(target, tag, fields) => {
+            let mut nix = format!(
+                "{{ __tag = {}; {}",
+                quote(&tag.name),
+                declarations.methods(&target.name)
+            );
             for (key, value) in fields {
                 nix.push_str(&format!("{} = {}; ", quote(&key[0].name), sub(value)));
             }
@@ -222,17 +339,35 @@ fn emit(
                 }
                 s.push_str(&format!("{key} = {}; ", sub(v)));
             }
-            if !r.methods.is_empty() {
+            let mut methods = BTreeMap::new();
+            if let Some(key) = &r.constructor {
+                s.push_str(&declarations.methods(&key.name));
+                match &declarations.defaults {
+                    Ok(defaults) => {
+                        if let Some(table) = defaults.get(&key.name) {
+                            for (name, origins) in table {
+                                let code = if origins.len() == 1 {
+                                    format!("yaxManifestDefault{}", origins.first().unwrap())
+                                } else {
+                                    fail(&format!("missing or ambiguous method {name}"))
+                                };
+                                methods.insert(name.clone(), code);
+                            }
+                        }
+                    }
+                    Err(e) => return fail(&e.message),
+                }
+            }
+            for method in &r.methods {
+                methods.insert(
+                    method.key.name.clone(),
+                    method_code(method, sub(method.body.as_ref().unwrap())),
+                );
+            }
+            if !methods.is_empty() {
                 s.push_str("__methods = { ");
-                for m in &r.methods {
-                    let mut v = sub(m.body.as_ref().unwrap());
-                    if m.params.is_empty() {
-                        v = format!("_: {v}");
-                    }
-                    for p in m.params.iter().rev() {
-                        v = format!("yax_{}: {v}", p.key.name);
-                    }
-                    s.push_str(&format!("{} = yax_self: {v}; ", quote(&m.key.name)));
+                for (name, code) in methods {
+                    s.push_str(&format!("{} = {code}; ", quote(&name)));
                 }
                 s.push_str("}; ");
             }
@@ -254,7 +389,7 @@ fn emit(
                 .join("");
             format!(
                 "(let {vars} in {})",
-                emit(body, path, buffers, stack, enums, manifest)
+                emit(body, path, buffers, stack, declarations, manifest)
             )
         }
         Lambda(LambdaParam::Name(p), body) => format!("(yax_{}: {})", p.key.name, sub(body)),
@@ -279,24 +414,33 @@ fn emit(
             }
         }
         Select(v, k) => format!("({}).{}", sub(v), quote(&k.name)),
-        Method(v, k, MethodAccess::Unbound) if matches!(&v.form, Var(name) if enums.contains(name)) =>
+        Method(v, k, MethodAccess::Unbound) if matches!(&v.form, Var(name) if declarations.enums.contains(name)) =>
         {
-            format!("{{ __tag = {}; }}", quote(&k.name))
+            let Var(name) = &v.form else { unreachable!() };
+            format!(
+                "{{ __tag = {}; {} }}",
+                quote(&k.name),
+                declarations.methods(name)
+            )
         }
         Method(v, k, b) => {
             let v = sub(v);
-            let method = format!("obj.__methods.{}", quote(&k.name));
-            format!(
-                "(let obj={v}; in {method}{})",
-                if *b == MethodAccess::Bound {
-                    " obj"
-                } else {
-                    ""
-                }
-            )
+            crate::check::collections::dynamic_method(&v, &k.name, *b)
+        }
+        Qualified(_, contract, key, receiver) => {
+            declarations.call(&contract.name, &key.name, sub(receiver))
+        }
+        Call(f, x)
+            if let Method(base, key, MethodAccess::Unbound) = &f.form
+                && let Var(name) = &base.form
+                && declarations
+                    .qualified
+                    .contains_key(&(name.clone(), key.name.clone())) =>
+        {
+            declarations.call(name, &key.name, sub(x))
         }
         Call(f, x) => format!("(({}) ({}))", sub(f), sub(x)),
-        Cast(v, _) => sub(v),
+        Generic(_, v) | Specialize(v, _) | Cast(v, _) => sub(v),
         If(c, a, b) => format!("(if {} then {} else {})", sub(c), sub(a), sub(b)),
         Add(a, b) => format!("({} + {})", sub(a), sub(b)),
         Lookup(s) => format!("<{s}>"),

@@ -1,6 +1,6 @@
 import type { SshOptions } from pkg::contracts::ssh;
 
-options: SshOptions => {
+options: dyn SshOptions => {
   services.openssh.enable: options.enabled,
   services.openssh.ports: [options.port],
 }

@@ -17,12 +17,13 @@ let
     name = "ssh";
     port = 22;
   };
-  web = Service {
+  webAt = port: Int => Service {
     name = "web";
-    port = 80;
+    port = port;
     portAt(self, offset) = self.port + offset + 1000;
   };
-  describe = s: Named & PortRange => {
+  web = webAt(80);
+  describe = s: dyn Named & dyn PortRange => {
     name = s.name;
     nextPort = s:portAt(1);
   };
@@ -30,5 +31,5 @@ let
 in {
   service = describe(ssh);
   bound = web:portAt(1);
-  rebound = fromWeb(ssh, 1);
+  rebound = fromWeb(webAt(22), 1);
 }
