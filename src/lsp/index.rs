@@ -35,6 +35,9 @@ impl<'a> Index<'a> {
         };
         let global = 0..len + 1;
         for (name, site) in &file.type_names {
+            if let Some(value) = file.config_modules.get(name) {
+                index.bind(name, site, &global, Some(value), VARIABLE, false);
+            }
             index.bind(name, site, &global, None, INTERFACE, true);
         }
         for import in &file.imports {
@@ -58,6 +61,9 @@ impl<'a> Index<'a> {
             for method in &block.methods {
                 index.method(method, None);
             }
+        }
+        for value in file.config_modules.values() {
+            index.visit(value);
         }
         index.visit(&file.body);
         index
@@ -129,6 +135,18 @@ impl<'a> Index<'a> {
         use Form::*;
         self.nodes.push(e);
         match &e.form {
+            Module(m) => {
+                for (p, _) in &m.pattern.fields {
+                    self.param(&p.key, &e.span);
+                }
+                if let Some(a) = &m.pattern.alias {
+                    self.param(a, &e.span);
+                }
+                for x in m.expressions() {
+                    self.visit(x);
+                }
+            }
+            Native(..) | ModuleRef(_) => {}
             Let(bindings, body) => {
                 for (key, value) in bindings {
                     let kind = if matches!(value.form, Lambda(..) | Generic(..)) {

@@ -308,6 +308,61 @@ The [hosts example](examples/interfaces/hosts.yax) uses both bound and unbound
 methods. Run `yax compile examples/interfaces/hosts.yax` and
 `nix-instantiate --eval --strict --json examples/interfaces/hosts.nix`.
 
+### Nix modules
+
+A named Yax module compiles to a Nix module function. Its argument pattern
+controls the names available in its body. Several declarations can share a file.
+
+```yax
+pub module pkg::shell::Schema {
+  options: { shell.banner: Opt::new(Lines {}) },
+}
+
+pub module pkg::shell::Defaults {
+  shell.banner: "Development shell",
+}
+
+pub module pkg::shell::Configuration {
+  import modules [pkg::shell::Schema, pkg::shell::Defaults];
+}
+```
+
+A package can return `pkg::shell::Configuration` in `outputs`, for example
+as `nixosModules.default`. Another native package can refer to the public
+declaration as `input::policy::shell::Configuration`. Register public names
+with `pub mod` or `package.discover`. Inside a module,
+`discover modules from ./machines;` imports the public module declarations in
+that directory and its descendants. A named module contributes once per Nix
+evaluation even when several imports reach it.
+
+Use `module { ... }` for an inline module. It can capture surrounding bindings.
+Use `module({ config, ... }) { ... }` to read the destination's configuration.
+Bare fields define options' values. A body with an `options:` declaration puts
+its definitions under `config:`. An optional argument interface, as in
+`module Root({ inputs, ... }: ProjectArgs)`, extends `Module<C>` and
+applies to its import tree. A child can declare a narrower set of requirements.
+
+`Opt::new` supports `Bool`, `Int`, `Str`, `Lines`, `Strings`, and `JoinedLines`.
+`Lines` accepts string contributions and joins them with newlines.
+`JoinedLines` accepts lists of strings and exposes the joined string through
+`config`. The Nix module system performs the merge and applies ordering and
+priorities. `Submodule` and `AttrsOfSubmodules` create nested evaluations.
+For example, `AttrsOfSubmodules<HomeArgs> { modules: [HomeSchema] }` supplies
+a base module and argument contract to each named home. Both constructors also
+accept `specialArgs`. `DeferredModule` stores module contributions for later
+selection.
+
+Run `yax check examples/modules --module pkg::root::Configuration` to check a
+specific evaluation. Yax combines declarations and reads at each destination.
+A standalone leaf can retain requirements until a root selects it. For a foreign
+Nix import, known Yax declarations still constrain writes. The named-root check
+reports writes whose declarations are opaque. Arbitrary Nix selections and
+custom merge or apply functions require evaluation for their full behavior.
+
+The [modules example](examples/modules) defines Alice's and Bob's homes in
+separate contributions. The flake check evaluates the exported module with
+Nixpkgs and checks the merged values.
+
 ## Install or develop with Nix
 
 From this checkout, `nix build` builds the CLI and LSP, and

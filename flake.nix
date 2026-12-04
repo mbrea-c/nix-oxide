@@ -69,6 +69,31 @@
               in import ${./tests/fleet-module.nix} { inherit pkgs; service = fleet.nixosModules.service; }
             ' > "$out"
           '';
+          distributed-modules = pkgs.runCommand "check-yax-distributed-modules" {
+            nativeBuildInputs = [ packages.yax pkgs.nix pkgs.git ];
+          } ''
+            export HOME="$TMPDIR" XDG_CACHE_HOME="$TMPDIR/cache"
+            export NIX_REMOTE="local?root=$TMPDIR/test-store"
+            nix-store --init
+            yax export ${./examples/modules} -o "$TMPDIR/example"
+            cp ${./tests/fixtures/module-policies.yax} "$TMPDIR/policies.yax"
+            yax compile "$TMPDIR/policies.yax"
+            nix --extra-experimental-features 'nix-command flakes' eval --offline --impure --expr '
+              let
+                lib = import ${nixpkgs}/lib;
+                example = builtins.getFlake ("path:" + builtins.getEnv "TMPDIR" + "/example");
+                evaluated = lib.evalModules { modules = [ example.nixosModules.default ]; };
+                policies = lib.evalModules { modules = [ (import (builtins.getEnv "TMPDIR" + "/policies.nix")) ]; };
+              in assert evaluated.config.homes == {
+                alice = { banner = "Welcome, Alice"; greeting = "Welcome, Alice"; };
+                bob.banner = "Welcome, Bob";
+              };
+              assert evaluated.config.tools == [ "ripgrep" ];
+              assert policies.config.homes.alice.greeting == "Alice";
+              assert policies.config.rendered == "hello\nworld";
+              true
+            ' > "$out"
+          '';
           neovim-yax = pkgs.runCommand "check-neovim-yax" { } ''
             export HOME="$TMPDIR"
             ${pkgs.neovim-unwrapped}/bin/nvim --headless -u NONE \

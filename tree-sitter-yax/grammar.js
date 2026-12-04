@@ -23,9 +23,17 @@ module.exports = grammar({
   ],
 
   rules: {
-    source_file: $ => seq(repeat(choice($.type_alias, $.interface_declaration, $.enum_declaration, $.struct_declaration, $.impl_block, $.module_declaration, $.type_import)), optional($._expression)),
+    source_file: $ => seq(repeat(choice($.type_alias, $.interface_declaration, $.enum_declaration, $.struct_declaration, $.impl_block, $.module_declaration, $.config_module_declaration, $.type_import)), optional($._expression)),
 
     module_declaration: $ => seq(optional('pub'), 'mod', field('name', $.identifier), ';'),
+    config_module_declaration: $ => seq(optional('pub'), 'module', field('name', $._declaration_name), optional($.module_header), $.module_body),
+    module_expression: $ => seq('module', optional($.module_header), $.module_body),
+    module_header: $ => seq('(', $.pattern_parameter, optional(seq(':', $._type)), ')'),
+    module_body: $ => seq('{', repeat(choice($.module_import, $.module_discovery,
+      seq(choice($.attribute, $.attribute_shorthand), choice(',', ';')))), optional(choice($.attribute, $.attribute_shorthand)), '}'),
+    module_import: $ => seq('import', 'modules', $.list, ';'),
+    module_discovery: $ => seq('discover', 'modules', 'from', $.path, ';'),
+    module_reference: $ => prec.left(10, seq(choice('pkg', 'input', $.module_reference), '::', $.identifier)),
     type_import: $ => seq(optional('pub'), 'import', 'type', '{', commaList($.type_name), '}', 'from', $.module_path, ';'),
     module_path: $ => seq(choice('pkg', 'input'), repeat(seq('::', $.identifier))),
 
@@ -76,7 +84,7 @@ module.exports = grammar({
     _expression: $ => choice($._operand, $.comparison),
     _operand: $ => choice(
       $.identifier, $.integer, $.float, $.boolean, $.string, $.path, $.lookup_path,
-      $.parenthesized_expression, $.list, $.attribute_set, $.constructor,
+      $.module_expression, $.module_reference, $.parenthesized_expression, $.list, $.attribute_set, $.constructor,
       $.lambda, $.let_expression, $.if_expression, $.import_expression,
       $.qualified_call, $.specialization, $.call, $.selection, $.method_access, $.cast, $.addition, $.concatenation, $.enum_constructor, $.match_expression,
     ),

@@ -65,7 +65,13 @@ pub struct Project<'a> {
     source_root: Option<&'a Path>,
     pub files: BTreeMap<PathBuf, Artifact>,
     pub helpers: Vec<Artifact>,
+    pub unchecked: BTreeSet<String>,
     active: BTreeSet<PathBuf>,
+    facts: BTreeMap<crate::check::config::Node, crate::check::config::Facts>,
+    module_contexts: BTreeMap<PathBuf, crate::modules::Context>,
+    module_roots: BTreeSet<crate::check::config::Node>,
+    pending_modules: BTreeSet<crate::check::config::Node>,
+    relocated: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl<'a> Project<'a> {
@@ -76,7 +82,13 @@ impl<'a> Project<'a> {
             source_root: None,
             files: BTreeMap::new(),
             helpers: Vec::new(),
+            unchecked: BTreeSet::new(),
             active: BTreeSet::new(),
+            facts: Default::default(),
+            module_contexts: Default::default(),
+            module_roots: Default::default(),
+            pending_modules: Default::default(),
+            relocated: Default::default(),
         }
     }
     pub fn for_file(buffers: &'a Buffers, path: &Path) -> std::result::Result<Self, Diagnostic> {
@@ -134,7 +146,7 @@ impl<'a> Project<'a> {
                 if span.contains(&offset)
                     && target
                         .as_ref()
-                        .is_none_or(|(best, _)| span.len() < best.len())
+                        .is_none_or(|(best, _)| span.len() <= best.len())
                 {
                     target = Some((span.clone(), ty.clone()));
                 }
@@ -171,8 +183,19 @@ impl<'a> Project<'a> {
                 error: Error::at(0..0, e.to_string()),
             })?,
         };
+        if output != path.with_extension("nix") {
+            self.relocated.insert(path.into(), output.into());
+        }
         self.active.insert(path.into());
+        let owner = crate::modules::package_root(path);
+        let provider = owner
+            .filter(|p| Some(*p) != self.context.root.as_deref())
+            .and_then(|p| self.context.provider_for(p));
+        let previous = provider.map(|p| std::mem::replace(&mut self.context, (*p).clone()));
         let result = self.compile(path, output, &source, report_type);
+        if let Some(context) = previous {
+            self.context = context;
+        }
         self.active.remove(path);
         let (v, type_only) = result.map_err(|error| Diagnostic {
             path: path.into(),
@@ -189,6 +212,16 @@ impl<'a> Project<'a> {
                 code: format!("{HEADER}{}\n", v.nix),
             },
         );
+        if self.active.is_empty() {
+            let roots = std::mem::take(&mut self.module_roots);
+            for root in roots {
+                let composed = self.facts.get(&root).is_some_and(|f| f.composes);
+                self.validate_module(&root, path, report_type, !composed)?;
+            }
+            while let Some(leaf) = self.pending_modules.pop_first() {
+                self.validate_module(&leaf, path, report_type, true)?;
+            }
+        }
         Ok(ty)
     }
     fn compile(
@@ -202,14 +235,76 @@ impl<'a> Project<'a> {
         if path.file_name().is_some_and(|n| n == "package.yax") {
             crate::check::retain_outputs(&mut file.body);
         }
-        let dir = output.parent().unwrap();
         let context = self.context.clone();
-        let imported = context.imported(&file, path, self.buffers, &mut BTreeSet::new())?;
+        let compiled = self.analyze(&file, path, output, source, report_type, &context, None)?;
+        if !compiled.facts.is_empty() {
+            self.module_contexts.insert(path.to_owned(), context);
+        }
+        self.pending_modules
+            .extend(compiled.facts.keys().map(|start| (path.to_owned(), *start)));
+        self.facts.extend(
+            compiled
+                .facts
+                .into_iter()
+                .map(|(start, facts)| ((path.to_owned(), start), facts)),
+        );
+        self.module_roots.extend(compiled.roots);
+        for provider in compiled
+            .method_sources
+            .into_iter()
+            .chain(compiled.module_sources)
+        {
+            if !self.active.contains(&provider) {
+                self.load(&provider, &provider.with_extension("nix"))
+                    .map_err(|d| Error::at(file.body.span.clone(), d.render()))?;
+            }
+        }
+        let v = compiled.value;
+        for (extension, code) in [
+            ("yax-modules.nix", compiled.modules),
+            ("yax-outputs.nix", compiled.outputs),
+            ("yax-methods.nix", compiled.methods),
+        ] {
+            let Some(code) = code else { continue };
+            self.helpers.push(Artifact {
+                ty: Type::Dyn,
+                type_only: false,
+                output: output.with_extension(extension),
+                code: format!("{HEADER}{code}\n"),
+            });
+        }
+        if path.file_name().is_some_and(|s| s == "flake.yax") {
+            let valid = matches!((&file.body.form,&v.ty),(Form::Record(record),Type::Record(attrs)) if record.constructor.is_none() && matches!(attrs.get("outputs"),Some(Type::Function(..))));
+            if !valid {
+                return Err(Error::at(
+                    file.body.span,
+                    "flake.yax requires an attribute set with an outputs function",
+                ));
+            }
+        }
+        Ok((v, file.type_only))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn analyze(
+        &mut self,
+        file: &crate::syntax::File,
+        path: &Path,
+        output: &Path,
+        source: &str,
+        report_type: &mut ReportType<'_>,
+        context: &crate::modules::Context,
+        specialization: Option<&crate::check::config::Scope>,
+    ) -> crate::syntax::Result<crate::check::Compiled> {
+        let dir = output.parent().unwrap();
+
+        let imported = context.imported(file, path, self.buffers, &mut BTreeSet::new())?;
+        let buffers = self.buffers;
+        let module_outputs = self.relocated.clone();
         let mut import = |p: &str, span: &Span| {
             let target = crate::modules::source_path(path, p, context.root.as_deref(), span)?;
             if self
                 .source_root
-                .is_some_and(|root| !target.starts_with(root))
+                .is_some_and(|root| !target.starts_with(context.root.as_deref().unwrap_or(root)))
             {
                 return Err(Error::at(
                     span.clone(),
@@ -248,46 +343,21 @@ impl<'a> Project<'a> {
             };
             Ok(Value::new(ty, format!("(import {})", nix_path(dir, &dest))))
         };
-        let compiled = Checker::run(
+        Checker::run(
             crate::check::SourceFile {
-                syntax: &file,
+                module_outputs: &module_outputs,
+                specialization,
+                buffers,
+                syntax: file,
                 text: source,
                 path,
             },
             output,
             report_type,
             &mut import,
-            &context,
+            context,
             imported,
-        )?;
-        for provider in compiled.method_sources {
-            if !self.active.contains(&provider) {
-                self.load(&provider, &provider.with_extension("nix"))
-                    .map_err(|d| Error::at(file.body.span.clone(), d.render()))?;
-            }
-        }
-        let v = compiled.value;
-        for (extension, code) in [
-            ("yax-outputs.nix", compiled.outputs),
-            ("yax-methods.nix", compiled.methods),
-        ] {
-            let Some(code) = code else { continue };
-            self.helpers.push(Artifact {
-                ty: Type::Dyn,
-                type_only: false,
-                output: output.with_extension(extension),
-                code: format!("{HEADER}{code}\n"),
-            });
-        }
-        if path.file_name().is_some_and(|s| s == "flake.yax") {
-            let valid = matches!((&file.body.form,&v.ty),(Form::Record(record),Type::Record(attrs)) if record.constructor.is_none() && matches!(attrs.get("outputs"),Some(Type::Function(..))));
-            if !valid {
-                return Err(Error::at(
-                    file.body.span,
-                    "flake.yax requires an attribute set with an outputs function",
-                ));
-            }
-        }
-        Ok((v, file.type_only))
+        )
     }
 }
+mod evaluation;

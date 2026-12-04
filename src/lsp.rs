@@ -94,8 +94,12 @@ impl Documents {
             if let Err(d) = Project::in_workspace(&self.text, path, self.root.as_deref())
                 .and_then(|mut project| project.load(path, &path.with_extension("nix")))
             {
-                items.push(json!({"range":range(&d.source,&d.error.span),"severity":1,
-                    "source":"yax","message":d.error.message}));
+                let (range, message) = if d.path == *path {
+                    (range(&d.source, &d.error.span), d.error.message)
+                } else {
+                    (range("", &(0..0)), d.render())
+                };
+                items.push(json!({"range":range,"severity":1,"source":"yax","message":message}));
             }
             send(
                 out,

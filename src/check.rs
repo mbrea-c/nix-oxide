@@ -71,6 +71,7 @@ pub(crate) type Types = BTreeMap<String, Type>;
 mod generics;
 pub(crate) use generics::shape;
 pub(crate) mod collections;
+pub(crate) mod config;
 mod interfaces;
 mod nominal;
 mod patterns;
@@ -143,6 +144,7 @@ fn resolve_scoped(
                 Type::OpenRecord(fields)
             }
         }
+        TypeForm::Resolved(t) => t.clone(),
         TypeForm::Attrs(t) => Type::Attrs(Box::new(recurse(t, cache, visiting)?)),
         TypeForm::List(t) => Type::List(Box::new(recurse(t, cache, visiting)?)),
         TypeForm::Record(fields) | TypeForm::OpenRecord(fields) => {
@@ -757,7 +759,10 @@ fn addition(left: Value, right: Value, span: &Span, label: &str) -> Result<(Type
 fn join(a: &Type, b: &Type, span: &Span) -> Result<Type> {
     if a == b {
         Ok(a.clone())
-    } else if *a == Type::Dyn || *b == Type::Dyn {
+    } else if *a == Type::Dyn
+        || *b == Type::Dyn
+        || matches!((a, b), (Type::ModuleValue { .. }, Type::ModuleValue { .. }))
+    {
         Ok(Type::Dyn)
     } else if matches!(a, Type::Applied(..) | Type::OpenRecord(_)) && accepts(a, b) {
         Ok(a.clone())
@@ -841,6 +846,7 @@ fn guard_in(
         Type::Float => ("isFloat", "v".into()),
         Type::Bool => ("isBool", "v".into()),
         Type::String => ("isString", "v".into()),
+        Type::ModuleValue { .. } => ("isFunction", "v".into()),
         Type::Path => ("isPath", "v".into()),
         Type::Attrs(item) => (
             "isAttrs",
@@ -981,6 +987,18 @@ enum Access<'a> {
 fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)>) {
     use Form::*;
     match &expr.form {
+        Module(m) => {
+            let mut inner = BTreeSet::new();
+            for x in m.expressions() {
+                free_variables(x, &mut inner);
+            }
+            inner.retain(|(name, _)| {
+                !m.pattern.fields.iter().any(|(p, _)| p.key.name == *name)
+                    && !m.pattern.alias.as_ref().is_some_and(|a| a.name == *name)
+            });
+            names.extend(inner);
+        }
+        Native(..) | ModuleRef(_) => {}
         Var(n) => {
             names.insert((n, Access::Value));
         }
@@ -1140,6 +1158,7 @@ pub(crate) fn interface_defaults<'a>(
     let mut defaults: Defaults = imports
         .map(|name| (name.clone(), Default::default()))
         .collect();
+    defaults.entry("Module".into()).or_default();
     let mut supersedes = BTreeMap::new();
     for name in file.interfaces.keys() {
         interfaces::inherit_defaults(
@@ -1180,6 +1199,41 @@ fn contract_info(
 }
 fn definitions(file: &File, path: &Path, context: &crate::modules::Context) -> Aliases {
     let mut definitions = file.aliases.clone();
+    let parameter = "C#std::Module".to_owned();
+    let module = Type::Template(
+        "Module".into(),
+        vec![parameter.clone()],
+        Box::new(Type::Contract(
+            ContractInfo {
+                id: "std::Module".into(),
+                name: "Module".into(),
+                owner: "std".into(),
+                source: Default::default(),
+                defaults: Default::default(),
+            },
+            Box::new(Type::OpenRecord(Types::from([(
+                "config".into(),
+                Type::Param(parameter),
+            )]))),
+        )),
+    );
+    definitions.insert(
+        "Module".into(),
+        Annotation {
+            span: 0..0,
+            form: TypeForm::Resolved(module),
+        },
+    );
+    for (name, decl) in &file.config_modules {
+        let ty = config::module_value_type(context, path, decl.span.start, Some(name));
+        definitions.insert(
+            name.clone(),
+            Annotation {
+                span: decl.span.clone(),
+                form: TypeForm::Resolved(ty),
+            },
+        );
+    }
     for (name, annotation) in &mut definitions {
         let id = context.enum_id(path, name);
         if let TypeForm::Enum(decl) = &mut annotation.form {
@@ -1295,17 +1349,33 @@ pub(crate) fn output_lambda(e: &Expr) -> Option<(&LambdaParam, &Expr)> {
 pub type Importer<'a> = dyn FnMut(&str, &Span) -> Result<Value> + 'a;
 pub type ReportType<'a> = dyn FnMut(&Span, &Type) + 'a;
 pub struct SourceFile<'a> {
+    pub module_outputs: &'a BTreeMap<PathBuf, PathBuf>,
+    pub specialization: Option<&'a config::Scope>,
+    pub buffers: &'a crate::project::Buffers,
     pub syntax: &'a File,
     pub text: &'a str,
     pub path: &'a Path,
 }
 pub struct Compiled {
+    pub facts: BTreeMap<usize, config::Facts>,
+    pub roots: BTreeSet<config::Node>,
     pub value: Value,
     pub outputs: Option<String>,
     pub methods: Option<String>,
+    pub modules: Option<String>,
+    pub module_sources: BTreeSet<PathBuf>,
     pub method_sources: BTreeSet<PathBuf>,
 }
 pub struct Checker<'a> {
+    module_stack: Vec<usize>,
+    config_reads: Vec<BTreeSet<config::OptionPath>>,
+    facts: BTreeMap<usize, config::Facts>,
+    module_types: BTreeMap<(usize, usize), Type>,
+    module_roots: BTreeSet<config::Node>,
+    specialization: Option<&'a config::Scope>,
+    buffers: &'a crate::project::Buffers,
+    module_outputs: &'a BTreeMap<PathBuf, PathBuf>,
+    module_sources: BTreeSet<PathBuf>,
     method_sources: BTreeSet<PathBuf>,
     pub file: &'a File,
     pub source: &'a str,
@@ -1337,6 +1407,9 @@ impl<'a> Checker<'a> {
         imported: Types,
     ) -> Result<Compiled> {
         let SourceFile {
+            module_outputs,
+            specialization,
+            buffers,
             syntax: file,
             text: source,
             path,
@@ -1374,6 +1447,15 @@ impl<'a> Checker<'a> {
             );
         }
         let mut c = Self {
+            module_stack: Vec::new(),
+            config_reads: Vec::new(),
+            module_outputs,
+            module_types: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            module_roots: BTreeSet::new(),
+            specialization,
+            buffers,
+            module_sources: BTreeSet::new(),
             method_sources: BTreeSet::new(),
             file,
             source,
@@ -1409,10 +1491,25 @@ impl<'a> Checker<'a> {
         let methods = c.compile_impls()?;
         // Nix requires flake.nix to remain a literal attribute set.
         c.local_defaults = is_flake;
+        let mut entries = String::new();
+        for (name, declaration) in &file.config_modules {
+            let Form::Module(module) = &declaration.form else {
+                unreachable!()
+            };
+            let (_, code) = c.config_module(module, &Types::new(), Some(name))?;
+            entries.push_str(&format!("{} = {code}; ", quote(name)));
+        }
+        let modules = (!entries.is_empty())
+            .then(|| c.with_defaults(format!("{{ {entries}}}"), &c.referenced_defaults));
         let mut value = c.expr(&file.body, &Types::new())?;
+        c.evaluation_roots(&value.ty);
         value.nix = c.with_defaults(value.nix, &c.referenced_defaults);
         Ok(Compiled {
             value,
+            facts: c.facts,
+            roots: c.module_roots,
+            modules,
+            module_sources: c.module_sources,
             outputs: c.outputs_helper,
             methods,
             method_sources: c.method_sources,
@@ -1598,6 +1695,12 @@ impl<'a> Checker<'a> {
                     )?,
                 ),
             ),
+            Native(ty, code) => (ty.clone(), code.clone()),
+            Module(m) => self.config_module(m, env, None)?,
+            ModuleRef(path) => self.module_ref(path, &e.span)?,
+            Var(n) if !env.contains_key(n) && self.file.config_modules.contains_key(n) => {
+                self.module_ref(std::slice::from_ref(n), &e.span)?
+            }
             Var(n) if n == "null" && !env.contains_key(n) => (Type::Unit, "null".into()),
             Var(n) => (
                 env.get(n)
@@ -1752,6 +1855,18 @@ impl<'a> Checker<'a> {
                 )
             }
             Select(base, key) => {
+                if let Some(reads) = self.config_reads.last_mut() {
+                    let mut path = vec![key.name.clone()];
+                    let mut root = base.as_ref();
+                    while let Select(base, key) = &root.form {
+                        path.push(key.name.clone());
+                        root = base;
+                    }
+                    if matches!(&root.form, Var(n) if n == "config") {
+                        path.reverse();
+                        reads.insert(path);
+                    }
+                }
                 let k = &key.name;
                 let v = self.expr(base, env)?;
                 let ty = selected_field(&v.ty, Some(k), &e.span)?;
@@ -1808,6 +1923,10 @@ impl<'a> Checker<'a> {
             }
         };
         let value = self.adapt(Value::new(ty, nix), expected, &e.span)?;
+        if !self.config_reads.is_empty() {
+            self.module_types
+                .insert((e.span.start, e.span.end), value.ty.clone());
+        }
         (self.report_type)(&e.span, &value.ty);
         Ok(value)
     }

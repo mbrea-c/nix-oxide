@@ -681,3 +681,55 @@ type Counts = Attrs<Int>;
             (string_content))
           (string
             (string_content)))))))
+
+====================
+Configuration declarations, discovery, imports and lexical modules
+====================
+
+pub module pkg::shell::Root({ config, ... }: ProjectArgs) {
+  import modules [input::policy::Schema];
+  discover modules from ./modules;
+  home: module { greeting: config.banner },
+}
+pkg::shell::Root
+
+---
+
+(source_file
+  (config_module_declaration
+    (qualified_name
+      (identifier)
+      (identifier)
+      (identifier))
+    (module_header
+      (pattern_parameter
+        (pattern
+          (pattern_field
+            (parameter
+              (identifier)))))
+      (type_name
+        (identifier)))
+    (module_body
+      (module_import
+        (list
+          (module_reference
+            (module_reference
+              (identifier))
+            (identifier))))
+      (module_discovery
+        (path))
+      (attribute
+        (attribute_path
+          (identifier))
+        (module_expression
+          (module_body
+            (attribute
+              (attribute_path
+                (identifier))
+              (selection
+                (identifier)
+                (identifier))))))))
+  (module_reference
+    (module_reference
+      (identifier))
+    (identifier)))

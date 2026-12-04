@@ -146,7 +146,7 @@ pub fn format(source: &str, max_width: usize) -> Result<String> {
         // The next closing bracket belongs to the current list, even when
         // this token just closed a nested group. Emit the comma before comments.
         if (next == "]" && s != "[" && groups.last().is_some_and(|&(vertical, _)| vertical))
-            || (next == "}" && s != "{" && groups.last() == Some(&(true, true)))
+            || (next == "}" && !matches!(s, "{" | ";") && groups.last() == Some(&(true, true)))
         {
             out.push(',');
         }

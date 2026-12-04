@@ -355,6 +355,15 @@ impl Documents {
         }
         for e in &index.nodes {
             match &e.form {
+                Form::ModuleRef(qualified) if e.span.contains(&offset) => {
+                    let ctx = Project::in_workspace(&self.text, path, self.root.as_deref())
+                        .ok()?
+                        .context;
+                    let path = ctx.config_exports.get(qualified)?.path(&ctx);
+                    let syntax = parser::parse(&modules::source(&self.text, &path).ok()?).ok()?;
+                    let span = syntax.type_names.get(qualified.last()?)?.clone();
+                    return self.file_location((path, span));
+                }
                 Form::Variant(ty, key, _) if key.span.contains(&offset) => {
                     return self.file_location(self.type_member(path, &file, &ty.name, &key.name)?);
                 }

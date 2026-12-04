@@ -9,7 +9,9 @@
 [(path) (lookup_path)] @string.special.path
 
 ["type" "interface" "extends" "enum" "struct" "impl" "dyn" "for"] @keyword.type
-["pub" "mod" "from" "let" "in" "as"] @keyword
+(config_module_declaration name: (identifier) @type.definition)
+(module_reference (identifier) @type)
+["module" "modules" "discover" "pub" "mod" "from" "let" "in" "as"] @keyword
 ["if" "then" "else" "match"] @keyword.conditional
 "import" @keyword.import
 ["=" "->" "=>" "+" "++" "==" "!=" "&" "?" "@"] @operator
@@ -32,7 +34,7 @@
 (compact_type_parameters) @type
 (type_name) @type
 ((type_name) @type.builtin
-  (#any-of? @type.builtin "Bool" "Int" "Float" "String" "Path" "Dyn" "Self"))
+  (#any-of? @type.builtin "Bool" "Int" "Float" "String" "Path" "Dyn" "Self" "Module"))
 ["List" "Attrs"] @type.builtin
 
 (attribute_path (_) @property)

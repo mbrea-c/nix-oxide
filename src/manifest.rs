@@ -162,6 +162,11 @@ fn emit_file(
     };
     let body = emit(&file.body, path, buffers, stack, &declarations, manifest);
     let mut bindings = String::from("yax_null = null; ");
+    for name in file.config_modules.keys() {
+        bindings.push_str(&format!(
+            "yax_{name} = throw \"modules are unavailable during manifest discovery\"; "
+        ));
+    }
     for methods in file
         .interfaces
         .values()
@@ -442,6 +447,10 @@ fn emit(
         If(c, a, b) => format!("(if {} then {} else {})", sub(c), sub(a), sub(b)),
         Binary(op, a, b) => format!("({} {} {})", sub(a), op.symbol(), sub(b)),
         Lookup(s) => format!("<{s}>"),
+        Module(_) | ModuleRef(_) => {
+            "(throw \"modules are unavailable during manifest discovery\")".into()
+        }
+        Native(_, code) => code.clone(),
         ImportLookup(x) => format!("(import {})", sub(x)),
     }
 }

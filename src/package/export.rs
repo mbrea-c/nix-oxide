@@ -108,7 +108,7 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
     let mut graph = Graph::load(root, &buffers, update)?;
     let refresh = update.unwrap_or_default();
     let existing_nix = graph.lock.nix.clone();
-    let (contexts, apis) = graph.contexts(&buffers, true)?;
+    let (contexts, apis) = graph.contexts(&buffers, true, &mut BTreeSet::new())?;
     let scratch = Scratch::new(&std::env::temp_dir()).map_err(ioerr)?;
     let tree = scratch.0.join("release");
     let vendor = tree.join("yax-packages");
@@ -128,6 +128,8 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
             }));
         }
     }
+    let mut staged: std::collections::BTreeMap<String, std::sync::Arc<Context>> =
+        std::collections::BTreeMap::new();
     for id in graph.order.iter().filter(|id| reachable.contains(*id)) {
         let n = &graph.nodes[id];
         let dir = encoded(id);
@@ -152,8 +154,20 @@ fn stage(root: &Path, update: Option<&[String]>) -> Result<Prepared> {
         for (owner, path) in &mut project.context.package_roots {
             *path = vendor.join(encoded(owner));
         }
+        for (child, provider) in &mut project.context.providers {
+            *provider = staged[child].clone();
+        }
+        for (name, child) in &n.edges {
+            if let Some(root) = project.context.package_roots.get(child) {
+                project
+                    .context
+                    .input_roots
+                    .insert(name.clone(), root.clone());
+            }
+        }
         project.context.index(&buffers).map_err(|e| e.message)?;
-        let staged_api = check_package(&project.context, &buffers)?;
+        staged.insert(id.clone(), std::sync::Arc::new(project.context.clone()));
+        let staged_api = check_package(&project.context, &buffers, &mut BTreeSet::new())?;
         if staged_api != apis[id] {
             return Err(format!(
                 "public interface of {} changed during preparation",

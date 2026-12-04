@@ -19,6 +19,7 @@ impl Api {
     pub fn scope_serialized_enums(&mut self, input: &str) {
         fn scope(ty: &mut Type, input: &str) {
             match ty {
+                Type::ModuleValue { .. } => *ty = Type::Dyn,
                 Type::Named(n) => {
                     n.id = format!("nix:{input}:{}", n.id);
                     n.owner = format!("nix:{input}:{}", n.owner);
@@ -102,6 +103,7 @@ impl Api {
 #[derive(Clone, Default)]
 pub struct Context {
     pub root: Option<PathBuf>,
+    pub providers: BTreeMap<String, std::sync::Arc<Context>>,
     pub inputs: BTreeMap<String, Api>,
     pub originals: BTreeMap<String, Api>,
     pub instance: String,
@@ -111,16 +113,32 @@ pub struct Context {
     pub discovery_roots: Vec<PathBuf>,
     pub files: BTreeSet<PathBuf>,
     pub exports: BTreeMap<Vec<String>, ExportSite>,
+    pub config_exports: BTreeMap<Vec<String>, ModuleSite>,
     pub public_modules: BTreeSet<String>,
 }
 
+#[derive(Clone)]
+pub struct ModuleSite {
+    pub owner: String,
+    pub source: PathBuf,
+    pub start: usize,
+}
+impl ModuleSite {
+    pub fn path(&self, ctx: &Context) -> PathBuf {
+        ctx.package_roots[&self.owner].join(&self.source)
+    }
+}
 #[derive(Clone)]
 pub struct ExportSite {
     pub path: PathBuf,
     pub span: Span,
 }
 
-fn discovery_files(root: &Path, dirs: &[PathBuf], buffers: &Buffers) -> Result<BTreeSet<PathBuf>> {
+pub(crate) fn discovery_files(
+    root: &Path,
+    dirs: &[PathBuf],
+    buffers: &Buffers,
+) -> Result<BTreeSet<PathBuf>> {
     let describe = |p: &Path, e: std::io::Error| Error::at(0..0, format!("{}: {e}", p.display()));
     let mut files = BTreeSet::new();
     let mut pending = Vec::new();
@@ -135,7 +153,7 @@ fn discovery_files(root: &Path, dirs: &[PathBuf], buffers: &Buffers) -> Result<B
                 ),
             ));
         }
-        if package_root(&target.join("_")) != Some(root) {
+        if package_root(&target.join("_")).is_some_and(|owner| owner != root) {
             return Err(Error::at(
                 0..0,
                 format!(
@@ -236,6 +254,14 @@ fn child(root: &Path, module: &[String]) -> PathBuf {
 }
 
 impl Context {
+    pub fn provider_for(&self, root: &Path) -> Option<std::sync::Arc<Self>> {
+        self.providers
+            .values()
+            .find(|p| p.root.as_deref() == Some(root))
+            .cloned()
+            .or_else(|| self.providers.values().find_map(|p| p.provider_for(root)))
+    }
+
     pub fn index(&mut self, buffers: &Buffers) -> Result<()> {
         let Some(root) = &self.root else {
             return Ok(());
@@ -256,6 +282,7 @@ impl Context {
             .chain(discovered.iter().cloned())
             .collect();
         self.exports.clear();
+        self.config_exports.retain(|name, _| name[0] == "input");
         self.extensions.clear();
         let location = |site: &ExportSite| {
             let (line, col) = source(buffers, &site.path)
@@ -310,6 +337,19 @@ impl Context {
                             location(&site)
                         ),
                     ));
+                }
+                if let Some(decl) = file.config_modules.get(segments.last().unwrap()) {
+                    let qualified = std::iter::once("pkg".to_owned())
+                        .chain(segments.iter().cloned())
+                        .collect();
+                    self.config_exports.insert(
+                        qualified,
+                        ModuleSite {
+                            owner: self.instance.clone(),
+                            source: path.strip_prefix(root).unwrap().into(),
+                            start: decl.span.start,
+                        },
+                    );
                 }
                 self.exports.insert(segments, site);
             }

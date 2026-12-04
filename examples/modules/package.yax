@@ -1,0 +1,9 @@
+pub mod root;
+
+{
+  package.name: "module-example",
+  package.version: "0.1.0",
+  package.discover: [./features],
+  export.flake: true,
+  outputs: { ... } => { nixosModules.default: pkg::root::Configuration },
+}

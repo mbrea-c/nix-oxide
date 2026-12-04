@@ -22,6 +22,19 @@ type Roles = BTreeMap<usize, NameRole>;
 // prevent an editor from highlighting the current buffer.
 fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Roles, callee: bool) {
     match &expr.form {
+        Form::Module(m) => {
+            let mut local = env.clone();
+            for (p, _) in &m.pattern.fields {
+                local.insert(&p.key.name, NameRole::Parameter);
+            }
+            if let Some(a) = &m.pattern.alias {
+                local.insert(&a.name, NameRole::Parameter);
+            }
+            for e in m.expressions() {
+                resolve(e, &local, roles, false);
+            }
+        }
+        Form::ModuleRef(_) | Form::Native(..) => {}
         Form::Var(name) => {
             if let Some((_, role)) = roles.range_mut(expr.span.clone()).next() {
                 *role = if callee {
@@ -294,6 +307,9 @@ pub fn full(source: &str, augments_syntax: bool) -> Vec<usize> {
             for method in &interface.methods {
                 resolve_method(method, &env, &mut roles);
             }
+        }
+        for value in file.config_modules.values() {
+            resolve(value, &env, &mut roles, false);
         }
         resolve(&file.body, &env, &mut roles, false);
     }

@@ -1,0 +1,30 @@
+interface HomeArgs extends Module<Dyn> {
+  who: String,
+}
+
+module HomeSchema { options: { greeting: Opt::new(Lines {}) } }
+
+module Welcome({ who, ... }) { greeting: who }
+
+module Root({ config, lib, ... }) {
+  options: {
+    template: Opt::new(DeferredModule {}),
+    homes: Opt::new(AttrsOfSubmodules<HomeArgs> {
+      modules: [HomeSchema],
+      specialArgs: { who: "Alice" },
+    }),
+    lines: Opt::new(JoinedLines {}),
+    rendered: Opt::new(Lines {}),
+  },
+  config: lib.mkIf(
+    true,
+    {
+      template: Welcome,
+      homes.alice: config.template,
+      lines: lib.mkBefore(["hello", "world"]),
+      rendered: config.lines,
+    }
+  ),
+}
+
+Root

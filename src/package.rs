@@ -417,8 +417,9 @@ impl Graph {
         &self,
         buffers: &Buffers,
         include_root: bool,
+        unchecked: &mut BTreeSet<String>,
     ) -> Result<(BTreeMap<String, Context>, BTreeMap<String, Api>)> {
-        let mut contexts = BTreeMap::new();
+        let mut contexts: BTreeMap<String, Context> = BTreeMap::new();
         let mut apis: BTreeMap<String, Api> = BTreeMap::new();
         for id in &self.order {
             let node = &self.nodes[id];
@@ -453,6 +454,20 @@ impl Graph {
             for (name, child) in &node.edges {
                 if let Some(root) = context.package_roots.get(child) {
                     context.input_roots.insert(name.clone(), root.clone());
+                    if let Some(provider) = contexts.get(child) {
+                        context
+                            .providers
+                            .insert(child.clone(), std::sync::Arc::new(provider.clone()));
+                        for (qualified, site) in &provider.config_exports {
+                            if qualified[0] == "pkg" {
+                                let key = ["input".into(), name.clone()]
+                                    .into_iter()
+                                    .chain(qualified[1..].iter().cloned())
+                                    .collect();
+                                context.config_exports.insert(key, site.clone());
+                            }
+                        }
+                    }
                 }
                 let api = if let Some(public) = apis.get(child) {
                     public.clone()
@@ -514,7 +529,7 @@ impl Graph {
             if !id.is_empty() || include_root {
                 apis.insert(
                     id.clone(),
-                    check_package(&context, buffers).map_err(|e| {
+                    check_package(&context, buffers, unchecked).map_err(|e| {
                         if id.is_empty() {
                             e
                         } else {
@@ -528,7 +543,7 @@ impl Graph {
         Ok((contexts, apis))
     }
     pub fn context(&self, buffers: &Buffers, owner: &Path) -> Result<Context> {
-        let contexts = self.contexts(buffers, false)?.0;
+        let contexts = self.contexts(buffers, false, &mut BTreeSet::new())?.0;
         let mut selected = contexts
             .values()
             .filter(|ctx| ctx.root.as_deref() == Some(owner));
@@ -544,7 +559,11 @@ impl Graph {
         Ok(first.clone())
     }
 }
-fn check_package(ctx: &Context, buffers: &Buffers) -> Result<Api> {
+fn check_package(
+    ctx: &Context,
+    buffers: &Buffers,
+    unchecked: &mut BTreeSet<String>,
+) -> Result<Api> {
     let mut project = Project::new(buffers);
     project.context = ctx.clone();
     let mut modules = ctx
@@ -558,6 +577,7 @@ fn check_package(ctx: &Context, buffers: &Buffers) -> Result<Api> {
             .load(path, &path.with_extension("nix"))
             .map_err(|d| d.render())?;
     }
+    unchecked.extend(project.unchecked);
     for (qualified, site) in &ctx.exports {
         let path = &site.path;
         if !cached.contains_key(path) {
@@ -640,7 +660,11 @@ fn check_package(ctx: &Context, buffers: &Buffers) -> Result<Api> {
     }
 }
 
-pub fn check(root: &Path, buffers: &Buffers) -> Result<Type> {
+pub fn check(root: &Path, buffers: &Buffers, unchecked: &mut BTreeSet<String>) -> Result<Type> {
     let g = Graph::load(root, buffers, None)?;
-    Ok(g.contexts(buffers, true)?.1.remove("").unwrap().outputs)
+    Ok(g.contexts(buffers, true, unchecked)?
+        .1
+        .remove("")
+        .unwrap()
+        .outputs)
 }

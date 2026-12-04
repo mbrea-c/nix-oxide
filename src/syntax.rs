@@ -22,6 +22,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Type {
+    ModuleValue {
+        owner: String,
+        source: std::path::PathBuf,
+        start: usize,
+        name: Option<String>,
+    },
     Param(String),
     Constraints(BTreeMap<String, Type>, Box<Type>),
     Intersection(Vec<Type>, Box<Type>),
@@ -135,6 +141,7 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ModuleValue { name, .. } => f.write_str(name.as_deref().unwrap_or("module")),
             Self::Contract(_, shape) => write!(f, "{shape}"),
             Self::Named(n) => f.write_str(&n.name),
             Self::Object(_, shape) => write!(f, "{shape}"),
@@ -224,6 +231,7 @@ pub struct NominalDecl {
 
 #[derive(Clone, Debug)]
 pub enum TypeForm {
+    Resolved(Type),
     Poly(Vec<TypeParameter>, Box<Annotation>),
     Template(AttributeKey, Vec<TypeParameter>, Box<Annotation>),
     Apply(AttributeKey, Vec<Annotation>),
@@ -323,6 +331,7 @@ pub struct ImplBlock {
 }
 #[derive(Debug)]
 pub struct File {
+    pub config_modules: BTreeMap<String, Expr>,
     pub implementations: Vec<ImplBlock>,
     pub modules: BTreeMap<String, bool>,
     pub public: std::collections::BTreeSet<String>,
@@ -397,6 +406,9 @@ impl BinaryOp {
 
 #[derive(Clone, Debug)]
 pub enum Form {
+    Module(Box<ConfigModule>),
+    ModuleRef(Vec<String>),
+    Native(Type, String),
     Qualified(AttributeKey, AttributeKey, AttributeKey, Box<Expr>),
     Generic(Vec<TypeParameter>, Box<Expr>),
     Specialize(Box<Expr>, Vec<Annotation>),
@@ -427,4 +439,29 @@ pub enum Form {
     Import(String),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigModule {
+    pub pattern: Pattern,
+    pub contract: Option<Annotation>,
+    pub imports: Vec<Expr>,
+    pub discoveries: Vec<(String, Span)>,
+    pub options: Option<Expr>,
+    pub config: Expr,
+}
+
+impl ConfigModule {
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.imports
+            .iter()
+            .chain(self.options.iter())
+            .chain(std::iter::once(&self.config))
+            .chain(
+                self.pattern
+                    .fields
+                    .iter()
+                    .filter_map(|(_, default)| default.as_ref()),
+            )
+    }
 }

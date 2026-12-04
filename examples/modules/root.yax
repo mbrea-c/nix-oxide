@@ -1,0 +1,8 @@
+interface ProjectArgs extends Module<Dyn> {
+  lib: Dyn,
+}
+
+pub module Configuration({ ... }: ProjectArgs) {
+  import modules [pkg::schema::Homes];
+  discover modules from ./features/machine;
+}

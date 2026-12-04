@@ -1,0 +1,639 @@
+use super::*;
+use crate::modules::{discovery_files, source, source_path};
+use crate::parser::parse;
+
+pub(crate) type Node = (PathBuf, usize);
+pub(crate) type OptionPath = Vec<String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Policy {
+    Lines,
+    String,
+    Bool,
+    Int,
+    Strings,
+    JoinedLines,
+    Submodule,
+    AttrsOfSubmodules,
+    DeferredModule,
+}
+impl Policy {
+    fn parse(e: &Expr) -> Option<(Self, &Record)> {
+        let Form::Call(f, arg) = &e.form else {
+            return None;
+        };
+        let Form::Method(base, name, MethodAccess::Unbound) = &f.form else {
+            return None;
+        };
+        if !matches!(&base.form, Form::Var(n) if n == "Opt") || name.name != "new" {
+            return None;
+        }
+        let Form::Record(r) = &arg.form else {
+            return None;
+        };
+        Some((
+            match r.constructor.as_ref()?.name.as_str() {
+                "Lines" => Self::Lines,
+                "Str" => Self::String,
+                "Bool" => Self::Bool,
+                "Int" => Self::Int,
+                "Strings" => Self::Strings,
+                "JoinedLines" => Self::JoinedLines,
+                "Submodule" => Self::Submodule,
+                "AttrsOfSubmodules" => Self::AttrsOfSubmodules,
+                "DeferredModule" => Self::DeferredModule,
+                _ => return None,
+            },
+            r,
+        ))
+    }
+    pub(crate) fn write_type(self) -> Type {
+        match self {
+            Self::Lines | Self::String => Type::String,
+            Self::Bool => Type::Bool,
+            Self::Int => Type::Int,
+            Self::Strings | Self::JoinedLines => Type::List(Box::new(Type::String)),
+            Self::Submodule | Self::AttrsOfSubmodules | Self::DeferredModule => Type::Dyn,
+        }
+    }
+    pub(crate) fn read_type(self) -> Type {
+        if self == Self::JoinedLines {
+            Type::String
+        } else {
+            self.write_type()
+        }
+    }
+    fn nix(self, lib: &str, modules: &[String], special: &str) -> String {
+        let submodule = || {
+            format!(
+                "submoduleWith {{ modules = [ {} ]; specialArgs = {special}; shorthandOnlyDefinesConfig = false; }}",
+                modules.join(" ")
+            )
+        };
+        let ty = match self {
+            Self::Lines => "lines".into(),
+            Self::String => "str".into(),
+            Self::Bool => "bool".into(),
+            Self::Int => "int".into(),
+            Self::Strings | Self::JoinedLines => format!("listOf {lib}.types.str"),
+            Self::Submodule => submodule(),
+            Self::AttrsOfSubmodules => format!("attrsOf ({lib}.types.{})", submodule()),
+            Self::DeferredModule => "deferredModule".into(),
+        };
+        let apply = if self == Self::JoinedLines {
+            "apply = builtins.concatStringsSep \"\\n\";"
+        } else {
+            ""
+        };
+        format!("({lib}.mkOption {{ type = {lib}.types.{ty}; {apply} }})")
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Write {
+    pub origin: OptionPath,
+    pub path: OptionPath,
+    pub span: Span,
+    pub ty: Type,
+    pub module: Option<Node>,
+    pub config_read: Option<OptionPath>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Destination {
+    pub args: Option<Types>,
+    pub bases: Vec<Option<Node>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Facts {
+    pub parent: Option<usize>,
+    pub destinations: BTreeMap<OptionPath, Destination>,
+    pub identity: Option<(PathBuf, String)>,
+    pub composes: bool,
+    pub requested: BTreeSet<String>,
+    pub contract: Option<Types>,
+    pub import_args: BTreeMap<String, Span>,
+    pub imports: Vec<(Option<Node>, Span)>,
+    pub options: BTreeMap<OptionPath, Option<Policy>>,
+    pub writes: Vec<Write>,
+    pub reads: BTreeSet<OptionPath>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Specialization {
+    pub args: Option<Types>,
+    pub config: Option<Type>,
+}
+
+pub(super) fn module_value_type(
+    ctx: &crate::modules::Context,
+    path: &Path,
+    start: usize,
+    name: Option<&str>,
+) -> Type {
+    let source = ctx
+        .root
+        .as_ref()
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path)
+        .into();
+    Type::ModuleValue {
+        owner: ctx.instance.clone(),
+        source,
+        start,
+        name: name.map(str::to_owned),
+    }
+}
+
+pub(crate) fn module_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Dyn | Type::Path | Type::Record(_) | Type::Function(..) | Type::ModuleValue { .. }
+    )
+}
+
+fn argument_fields(ty: &Type, span: &Span) -> Result<Types> {
+    if ty.contract_id().is_some()
+        && let Type::Record(args) = shape(ty).into_owned()
+        && args.contains_key("config")
+    {
+        return Ok(args);
+    }
+    Err(Error::at(
+        span.clone(),
+        "module argument contracts must be interfaces providing config through Module<C>",
+    ))
+}
+
+pub(crate) type Scope = BTreeMap<usize, Specialization>;
+
+impl Checker<'_> {
+    fn reference(&mut self, target: &Path, name: &str) -> String {
+        let dest = self
+            .module_outputs
+            .get(target)
+            .map_or(target, PathBuf::as_path);
+        if target != self.path {
+            self.module_sources.insert(target.to_owned());
+        }
+        format!(
+            "(import {}).{}",
+            nix_path(self.out_dir, &dest.with_extension("yax-modules.nix")),
+            quote(name)
+        )
+    }
+    pub(super) fn module_ref(&mut self, path: &[String], span: &Span) -> Result<(Type, String)> {
+        let name = path.last().unwrap();
+        let (provider, ty) = if path.len() == 1 {
+            let start = self.file.config_modules[name].span.start;
+            (
+                self.path.to_owned(),
+                module_value_type(self.context, self.path, start, Some(name)),
+            )
+        } else {
+            let site = self.context.config_exports.get(path).ok_or_else(|| {
+                Error::at(span.clone(), format!("unknown module {}", path.join("::")))
+            })?;
+            (
+                site.path(self.context),
+                Type::ModuleValue {
+                    owner: site.owner.clone(),
+                    source: site.source.clone(),
+                    start: site.start,
+                    name: Some(name.clone()),
+                },
+            )
+        };
+        Ok((ty, self.reference(&provider, name)))
+    }
+    fn module_node(&mut self, ty: &Type) -> Option<Node> {
+        let Type::ModuleValue {
+            owner,
+            source,
+            start,
+            ..
+        } = ty
+        else {
+            return None;
+        };
+        let path = if source.is_absolute() {
+            source.clone()
+        } else {
+            self.context
+                .package_roots
+                .get(owner)
+                .or(self.context.root.as_ref())?
+                .join(source)
+        };
+        if path != self.path {
+            self.module_sources.insert(path.clone());
+        }
+        Some((path, *start))
+    }
+    pub(super) fn evaluation_roots(&mut self, ty: &Type) {
+        match ty {
+            Type::ModuleValue { .. } => {
+                if let Some(n) = self.module_node(ty) {
+                    self.module_roots.insert(n);
+                }
+            }
+            Type::Record(fields) => {
+                for t in fields.values() {
+                    self.evaluation_roots(t);
+                }
+            }
+            Type::Function(_, out) if self.path.file_name().is_some_and(|p| p == "package.yax") => {
+                self.evaluation_roots(out)
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn config_module(
+        &mut self,
+        m: &ConfigModule,
+        env: &Types,
+        name: Option<&str>,
+    ) -> Result<(Type, String)> {
+        let start = name.map_or(m.config.span.start, |name| {
+            self.file.config_modules[name].span.start
+        });
+        self.config_reads.push(Default::default());
+        let parent = self.module_stack.last().copied();
+        self.module_stack.push(start);
+        let mut facts = Facts {
+            parent,
+            composes: m.options.is_some() || !m.imports.is_empty() || !m.discoveries.is_empty(),
+            requested: m
+                .pattern
+                .fields
+                .iter()
+                .map(|(p, _)| p.key.name.clone())
+                .collect(),
+            ..Default::default()
+        };
+        if let Some(a) = &m.contract {
+            let ty = self.annotation(a)?;
+            facts.contract = Some(argument_fields(&ty, &a.span)?);
+        }
+        let specialization = self.specialization.and_then(|scope| scope.get(&start));
+        let args = facts
+            .contract
+            .as_ref()
+            .or_else(|| specialization.and_then(|s| s.args.as_ref()));
+        let mut local = env.clone();
+        let mut pattern = m.pattern.clone();
+        for (param, _) in &mut pattern.fields {
+            let key = &param.key;
+            let promised = match args {
+                None => None,
+                Some(fields) => Some(fields.get(&key.name).ok_or_else(|| {
+                    let names = fields.keys().cloned().collect::<Vec<_>>().join(", ");
+                    Error::at(key.span.clone(),format!("module argument {} is absent from its argument contract (available: {names})",key.name))
+                })?),
+            };
+            let mut ty = if let Some(a) = &param.annotation {
+                self.annotation(a)?
+            } else {
+                promised.cloned().unwrap_or(Type::Dyn)
+            };
+            if promised.is_some_and(|t| !satisfies(&ty, t)) {
+                return Err(Error::at(
+                    key.span.clone(),
+                    format!("incompatible argument {}", key.name),
+                ));
+            }
+            if key.name == "config"
+                && let Some(config) = specialization.and_then(|s| s.config.as_ref())
+            {
+                ty = config.clone();
+            }
+            local.insert(key.name.clone(), ty.clone());
+            param.annotation = Some(Annotation {
+                span: key.span.clone(),
+                form: TypeForm::Resolved(ty),
+            });
+        }
+        if let Some(a) = &pattern.alias {
+            local.insert(a.name.clone(), Type::Dyn);
+        }
+        let mut imports = Vec::new();
+        for expr in &m.imports {
+            let mut free = BTreeSet::new();
+            // A module literal is already selected. Its body is evaluated later.
+            if !matches!(expr.form, Form::Module(_) | Form::Lambda(..)) {
+                free_variables(expr, &mut free);
+            }
+            for (name, access) in free {
+                if pattern.fields.iter().any(|(p, _)| p.key.name == name) {
+                    facts.import_args.insert(name.to_owned(), expr.span.clone());
+                } else if pattern.alias.as_ref().is_some_and(|a| a.name == name)
+                    && let Access::Field(key) = access
+                {
+                    facts.import_args.insert(key.to_owned(), expr.span.clone());
+                }
+            }
+            if facts.import_args.contains_key("config") {
+                return Err(Error::at(
+                    expr.span.clone(),
+                    "config is unavailable during module import selection",
+                ));
+            }
+            let value = self.expr(expr, &local)?;
+            let target = self.module_node(&value.ty);
+            if !module_type(&value.ty) {
+                return Err(Error::at(
+                    expr.span.clone(),
+                    format!("expected a module import, found {}", value.ty),
+                ));
+            }
+            facts.imports.push((target, expr.span.clone()));
+            imports.push(format!("({})", value.nix));
+        }
+        for (dir, span) in &m.discoveries {
+            let root = self
+                .context
+                .root
+                .as_deref()
+                .unwrap_or_else(|| self.path.parent().unwrap());
+            let dir = source_path(self.path, dir, Some(root), span)?;
+            for path in discovery_files(root, &[dir], self.buffers)
+                .map_err(|e| Error::at(span.clone(), e.message))?
+            {
+                let text = source(self.buffers, &path)?;
+                let file = parse(&text).map_err(|e| {
+                    Error::at(span.clone(), format!("{}: {}", path.display(), e.message))
+                })?;
+                for (n, decl) in &file.config_modules {
+                    if file.public.contains(n) {
+                        facts
+                            .imports
+                            .push((Some((path.clone(), decl.span.start)), span.clone()));
+                        imports.push(format!("({})", self.reference(&path, n)));
+                    }
+                }
+            }
+        }
+        let mut whole = "yaxArgs".to_owned();
+        while pattern.fields.iter().any(|(p, _)| p.key.name == whole) {
+            whole.push('\'');
+        }
+        let options = match &m.options {
+            Some(expr) => {
+                self.module_options(expr, &local, &mut facts, &[], &format!("{whole}.lib"))?
+            }
+            None => "{}".into(),
+        };
+        // Lower config once with ordinary lexical scope. The module system owns merge and evaluation.
+        let config = self.expr(&m.config, &local)?;
+        self.module_writes(&m.config, &[], &mut facts)?;
+        let key = name.map_or_else(String::new, |n| {
+            let root = self
+                .context
+                .root
+                .as_deref()
+                .unwrap_or_else(|| self.path.parent().unwrap());
+            let id = if let Some(path) = self.file.public_paths.get(n)
+                && path.segments.first().is_some_and(|s| s == "pkg")
+            {
+                format!("{}:{}", self.context.instance, path.segments.join("::"))
+            } else if self.context.root.is_some() {
+                self.context.enum_id(self.path, n)
+            } else {
+                format!("{}::{n}", self.path.file_name().unwrap().to_string_lossy())
+            };
+            facts.identity = Some((root.into(), id.clone()));
+            format!(
+                "key = (builtins.toString {} + {}); ",
+                nix_path(self.out_dir, root),
+                quote(&format!(":yax:{id}"))
+            )
+        });
+        let body = Expr {
+            span: m.config.span.clone(),
+            form: Form::Native(
+                Type::Dyn,
+                format!(
+                    "{{ {key}imports = [ {} ]; options = {options}; config = {}; }}",
+                    imports.join(" "),
+                    config.nix
+                ),
+            ),
+        };
+        self.module_stack.pop();
+        facts.reads = self.config_reads.pop().unwrap();
+        self.facts.insert(start, facts);
+        let (_, nix) = self.pattern_lambda(&pattern, &body, env, None)?;
+        Ok((module_value_type(self.context, self.path, start, name), nix))
+    }
+    fn module_options(
+        &mut self,
+        expr: &Expr,
+        env: &Types,
+        facts: &mut Facts,
+        prefix: &[String],
+        lib: &str,
+    ) -> Result<String> {
+        if let Some((policy, record)) = Policy::parse(expr) {
+            if prefix.is_empty() {
+                return Err(Error::at(
+                    expr.span.clone(),
+                    "an option declaration needs a name",
+                ));
+            }
+            let mut dest = Destination::default();
+            let mut bases = Vec::new();
+            let mut special = "{}".to_owned();
+            let nested = matches!(policy, Policy::Submodule | Policy::AttrsOfSubmodules);
+            if !record.methods.is_empty()
+                || record.arguments.len() > usize::from(nested)
+                || (!nested && !record.fields.is_empty())
+            {
+                return Err(Error::at(
+                    expr.span.clone(),
+                    format!("unexpected parameters for {policy:?}"),
+                ));
+            }
+            if let Some(a) = record.arguments.first() {
+                let raw = match &a.form {
+                    TypeForm::Value(a) => a.as_ref(),
+                    _ => a,
+                };
+                let ty = self.annotation(raw)?;
+                dest.args = Some(argument_fields(&ty, &a.span)?);
+            }
+            for (keys, value) in &record.fields {
+                match keys.as_slice() {
+                    [k] if k.name == "modules" => {
+                        let Form::List(items) = &value.form else {
+                            return Err(Error::at(
+                                value.span.clone(),
+                                "expected a list of base modules",
+                            ));
+                        };
+                        for e in items {
+                            let v = self.expr(e, env)?;
+                            if !module_type(&v.ty) {
+                                return Err(Error::at(
+                                    e.span.clone(),
+                                    format!("expected a base module, found {}", v.ty),
+                                ));
+                            }
+                            dest.bases.push(self.module_node(&v.ty));
+                            bases.push(format!("({})", v.nix));
+                        }
+                    }
+                    [k] if k.name == "specialArgs" => {
+                        let v = self.expr(value, env)?;
+                        if !matches!(
+                            shape(&v.ty).as_ref(),
+                            Type::Record(_) | Type::Attrs(_) | Type::Dyn
+                        ) {
+                            return Err(Error::at(
+                                value.span.clone(),
+                                "specialArgs must be an attribute set",
+                            ));
+                        }
+                        if let (Some(args), Type::Record(fields)) =
+                            (&dest.args, shape(&v.ty).as_ref())
+                        {
+                            for (name, actual) in fields {
+                                if let Some(ty) = args.get(name)
+                                    && !accepts(ty, actual)
+                                {
+                                    return Err(Error::at(
+                                        value.span.clone(),
+                                        format!("specialArgs.{name} expects {ty}, found {actual}"),
+                                    ));
+                                }
+                            }
+                        }
+                        special = v.nix;
+                    }
+                    _ => {
+                        return Err(Error::at(
+                            keys[0].span.clone(),
+                            "expected modules or specialArgs",
+                        ));
+                    }
+                }
+            }
+            if nested {
+                facts.destinations.insert(prefix.to_vec(), dest);
+            }
+            facts.options.insert(prefix.to_vec(), Some(policy));
+            return Ok(policy.nix(lib, &bases, &special));
+        }
+        if let Form::Record(record) = &expr.form
+            && record.constructor.is_none()
+            && record.methods.is_empty()
+        {
+            let mut fields = String::new();
+            for (keys, value) in &record.fields {
+                let mut path = prefix.to_vec();
+                path.extend(keys.iter().map(|k| k.name.clone()));
+                let value = self.module_options(value, env, facts, &path, lib)?;
+                let key = keys
+                    .iter()
+                    .map(|k| quote(&k.name))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                fields.push_str(&format!("{key} = {value}; "));
+            }
+            return Ok(format!("{{ {fields}}}"));
+        }
+        let value = self.expr(expr, env)?;
+        if !matches!(value.ty, Type::Dyn | Type::Record(_) | Type::OpenRecord(_)) {
+            return Err(Error::at(
+                expr.span.clone(),
+                format!("expected an option declaration, found {}", value.ty),
+            ));
+        }
+        facts.options.insert(prefix.to_vec(), None);
+        Ok(value.nix)
+    }
+    fn module_writes(&mut self, expr: &Expr, path: &[String], facts: &mut Facts) -> Result<()> {
+        if let Form::Record(record) = &expr.form
+            && record.constructor.is_none()
+            && record.methods.is_empty()
+            && (!record.fields.is_empty() || path.is_empty())
+        {
+            for (keys, value) in &record.fields {
+                let mut next = path.to_vec();
+                next.extend(keys.iter().map(|k| k.name.clone()));
+                self.module_writes(value, &next, facts)?;
+            }
+            return Ok(());
+        }
+        if let Form::Call(f, value) = &expr.form {
+            let (op, cond) = if let Form::Call(op, cond) = &f.form {
+                (op.as_ref(), Some(cond))
+            } else {
+                (f.as_ref(), None)
+            };
+            if let Form::Select(base, key) = &op.form
+                && facts.requested.contains("lib")
+                && matches!(&base.form,Form::Var(n) if n == "lib")
+                && matches!(
+                    (key.name.as_str(), cond),
+                    ("mkIf", Some(_)) | ("mkBefore" | "mkAfter" | "mkDefault" | "mkForce", None)
+                )
+            {
+                if let Some(cond) = cond
+                    && let Some(ty) = self.module_types.get(&(cond.span.start, cond.span.end))
+                    && !accepts(&Type::Bool, ty)
+                {
+                    return Err(Error::at(
+                        cond.span.clone(),
+                        format!("expected Bool, found {ty}"),
+                    ));
+                }
+                return self.module_writes(value, path, facts);
+            }
+        }
+        if let Form::Let(_, body) = &expr.form {
+            return self.module_writes(body, path, facts);
+        }
+        let ty = self
+            .module_types
+            .get(&(expr.span.start, expr.span.end))
+            .cloned()
+            .unwrap_or(Type::Dyn);
+        let mut base = expr;
+        let mut keys = Vec::new();
+        while let Form::Select(next, key) = &base.form {
+            keys.push(key.name.clone());
+            base = next;
+        }
+        keys.reverse();
+        let config_read = (matches!(&base.form,Form::Var(n) if n=="config")
+            && facts.requested.contains("config"))
+        .then_some(keys);
+        let mut leaves = vec![(path.to_vec(), ty, config_read)];
+        while let Some((path, ty, read)) = leaves.pop() {
+            if let Type::Record(fields) = &ty
+                && !fields.is_empty()
+            {
+                for (key, value) in fields {
+                    let mut child = path.clone();
+                    child.push(key.clone());
+                    let child_read = read.as_ref().map(|p| {
+                        let mut p = p.clone();
+                        p.push(key.clone());
+                        p
+                    });
+                    leaves.push((child, value.clone(), child_read));
+                }
+                continue;
+            }
+            let module = self.module_node(&ty);
+            facts.writes.push(Write {
+                origin: path.clone(),
+                path,
+                span: expr.span.clone(),
+                ty,
+                module,
+                config_read: read,
+            });
+        }
+        Ok(())
+    }
+}

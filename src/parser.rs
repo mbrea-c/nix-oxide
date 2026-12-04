@@ -288,7 +288,7 @@ pub const KEYWORDS: &[&str] = &[
     "type", "let", "in", "if", "then", "else", "true", "false", "as", "import", "enum", "match",
 ];
 pub const BUILTIN_TYPES: &[&str] = &[
-    "Bool", "Int", "Float", "String", "Path", "List", "Attrs", "Dyn",
+    "Bool", "Int", "Float", "String", "Path", "List", "Attrs", "Dyn", "Module",
 ];
 
 fn decode(t: &Token) -> Result<String> {
@@ -352,6 +352,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         i: 0,
         mark,
     };
+    let mut config_modules = BTreeMap::new();
     let mut implementations = Vec::new();
     let mut aliases = BTreeMap::new();
     let mut interfaces = BTreeMap::new();
@@ -368,7 +369,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
             && p.tokens.get(p.i + 1).is_some_and(|t| {
                 matches!(
                     t.text,
-                    "mod" | "type" | "interface" | "enum" | "struct" | "import"
+                    "mod" | "module" | "type" | "interface" | "enum" | "struct" | "import"
                 )
             });
         if published {
@@ -463,7 +464,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                     methods,
                 });
             }
-            "type" | "interface" | "enum" | "struct"
+            "module" | "type" | "interface" | "enum" | "struct"
                 if next.is_some_and(|t| t.kind == Kind::Word) =>
             {
                 let keyword = p.bump();
@@ -497,7 +498,16 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                     );
                 }
                 type_names.insert(name.clone(), key.span.clone());
-                if keyword.text == "struct" {
+                if keyword.text == "module" {
+                    let form = p.config_module()?;
+                    config_modules.insert(
+                        name,
+                        Expr {
+                            form,
+                            span: keyword.span.start..p.tokens[p.i - 1].span.end,
+                        },
+                    );
+                } else if keyword.text == "struct" {
                     p.open_fields(false)?;
                     let mut fields = BTreeMap::new();
                     while !p.take("}") {
@@ -550,6 +560,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         return Err(p.error("expected end of file"));
     }
     Ok(File {
+        config_modules,
         member_names,
         type_names,
         implementations,
@@ -570,6 +581,12 @@ enum TypeContext {
     Alias,
     Annotation,
     Contract,
+}
+
+#[derive(Default)]
+struct ModuleStatements {
+    imports: Vec<Expr>,
+    discoveries: Vec<(String, Span)>,
 }
 
 struct Parser<'a, 'm> {
@@ -1068,7 +1085,32 @@ impl<'a> Parser<'a, '_> {
         }
         Ok(e)
     }
+    fn list_items(&mut self) -> Result<Vec<Expr>> {
+        let mut items = Vec::new();
+        while !self.take("]") {
+            items.push(self.expr()?);
+            if !self.take(",") {
+                self.expect("]")?;
+                break;
+            }
+            if self.cur().text == "]" {
+                (self.mark)(
+                    self.tokens[self.i - 1].span.start,
+                    NameRole::OptionalDelimiter,
+                );
+            }
+        }
+        Ok(items)
+    }
     fn record(&mut self, constructor: Option<AttributeKey>, payload: bool) -> Result<Form> {
+        self.record_body(constructor, payload, None)
+    }
+    fn record_body(
+        &mut self,
+        constructor: Option<AttributeKey>,
+        payload: bool,
+        mut statements: Option<&mut ModuleStatements>,
+    ) -> Result<Form> {
         let open = self.tokens[self.i - 1].span.start;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
@@ -1076,6 +1118,35 @@ impl<'a> Parser<'a, '_> {
         let mut keys = BTreeSet::<Vec<String>>::new();
         while !self.take("}") {
             let span = self.cur().span.clone();
+            if let Some(statements) = statements.as_deref_mut()
+                && matches!(self.cur().text, "import" | "discover")
+                && self
+                    .tokens
+                    .get(self.i + 1)
+                    .is_some_and(|t| t.text == "modules")
+            {
+                let op = self.bump();
+                (self.mark)(op.span.start, NameRole::Keyword);
+                let modules = self.bump();
+                (self.mark)(modules.span.start, NameRole::Keyword);
+                if op.text == "discover" {
+                    let start = self.cur().span.start;
+                    (self.mark)(start, NameRole::Keyword);
+                    self.expect("from")?;
+                    if self.cur().kind != Kind::Path {
+                        return Err(self.error("expected a discovery directory"));
+                    }
+                    let path = self.bump();
+                    statements
+                        .discoveries
+                        .push((path.text.to_owned(), path.span));
+                } else {
+                    self.expect("[")?;
+                    statements.imports.extend(self.list_items()?);
+                }
+                self.expect(";")?;
+                continue;
+            }
             let mut key = vec![self.key()?];
             if matches!(self.cur().text, "(" | "<") && !payload {
                 let name = key.pop().unwrap();
@@ -1150,6 +1221,77 @@ impl<'a> Parser<'a, '_> {
             fields,
             methods,
         }))
+    }
+    fn config_module(&mut self) -> Result<Form> {
+        let (pattern, contract) = if self.take("(") {
+            if self.cur().text != "{" {
+                return Err(self.error("expected a module argument pattern"));
+            }
+            let LambdaParam::Pattern(p) = self.lambda_param(&mut BTreeSet::new())? else {
+                unreachable!()
+            };
+            let contract = if self.take(":") {
+                Some(self.annotation(TypeContext::Contract)?)
+            } else {
+                None
+            };
+            self.expect(")")?;
+            (p, contract)
+        } else {
+            (
+                Pattern {
+                    alias: None,
+                    fields: Vec::new(),
+                    open: true,
+                },
+                None,
+            )
+        };
+        let start = self.cur().span.start;
+        self.expect("{")?;
+        let mut statements = ModuleStatements::default();
+        let Form::Record(mut record) = self.record_body(None, false, Some(&mut statements))? else {
+            unreachable!()
+        };
+        let span = start..self.tokens[self.i - 1].span.end;
+        if !record.methods.is_empty() {
+            return Err(Error::at(
+                span,
+                "a module body contains option definitions, not methods",
+            ));
+        }
+        let explicit = record
+            .fields
+            .iter()
+            .any(|(ks, _)| matches!(ks[0].name.as_str(), "config" | "options"));
+        let mut options = None;
+        let mut config = None;
+        if explicit {
+            for (ks, expr) in std::mem::take(&mut record.fields) {
+                if ks.len() != 1 || !matches!(ks[0].name.as_str(), "config" | "options") {
+                    return Err(Error::at(
+                        ks[0].span.clone(),
+                        "put settings under config when a module uses explicit options or config",
+                    ));
+                }
+                if ks[0].name == "config" {
+                    config = Some(expr);
+                } else {
+                    options = Some(expr);
+                }
+            }
+        }
+        Ok(Form::Module(Box::new(ConfigModule {
+            pattern,
+            contract,
+            imports: statements.imports,
+            discoveries: statements.discoveries,
+            options,
+            config: config.unwrap_or(Expr {
+                form: Form::Record(record),
+                span,
+            }),
+        })))
     }
     fn lambda_param(&mut self, names: &mut BTreeSet<String>) -> Result<LambdaParam> {
         let mut alias = None;
@@ -1411,6 +1553,24 @@ impl<'a> Parser<'a, '_> {
                     span: head..self.tokens[self.i - 1].span.end,
                 }),
             )
+        } else if self.cur().text == "module"
+            && (self.tokens.get(self.i + 1).is_some_and(|t| t.text == "{")
+                || self.tokens.get(self.i + 1).is_some_and(|t| t.text == "(")
+                    && self.closes[self.i + 1]
+                        .and_then(|end| self.tokens.get(end + 1))
+                        .is_some_and(|t| t.text == "{"))
+        {
+            let token = self.bump();
+            (self.mark)(token.span.start, NameRole::Keyword);
+            self.config_module()?
+        } else if matches!(self.cur().text, "pkg" | "input")
+            && self.tokens.get(self.i + 1).is_some_and(|t| t.text == "::")
+        {
+            let mut path = vec![self.name(NameRole::Type)?];
+            while self.take("::") {
+                path.push(self.name(NameRole::Type)?);
+            }
+            Form::ModuleRef(path)
         } else if self.is_lambda_head() {
             self.lambda(constructor, false)?
         } else if self.take("(") {
@@ -1422,21 +1582,7 @@ impl<'a> Parser<'a, '_> {
         } else if self.take("match") {
             self.match_expression()?
         } else if self.take("[") {
-            let mut items = Vec::new();
-            while !self.take("]") {
-                items.push(self.expr()?);
-                if !self.take(",") {
-                    self.expect("]")?;
-                    break;
-                }
-                if self.cur().text == "]" {
-                    (self.mark)(
-                        self.tokens[self.i - 1].span.start,
-                        NameRole::OptionalDelimiter,
-                    );
-                }
-            }
-            Form::List(items)
+            Form::List(self.list_items()?)
         } else if self.take("let") {
             let mut bindings = Vec::new();
             let mut names = BTreeSet::new();

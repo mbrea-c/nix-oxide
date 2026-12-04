@@ -33,6 +33,9 @@ enum Command {
     Check {
         #[arg(default_value = ".", value_name = "FILE.yax")]
         file: PathBuf,
+        /// Check a named module as the root of an evaluation
+        #[arg(long, value_name = "NAME")]
+        module: Option<String>,
     },
     /// Compile the local import graph to Nix
     Compile {
@@ -188,17 +191,34 @@ fn fmt_files(files: &[PathBuf], check: bool, width: usize) -> CliResult<()> {
     }
 }
 
-fn check_file(file: &Path) -> CliResult<()> {
+fn check_file(file: &Path, module: Option<&str>) -> CliResult<()> {
     let path = input(file)?;
     let buffers = Buffers::new();
-    if path.file_name().is_some_and(|n| n == "package.yax") {
-        println!("{}", package::check(path.parent().unwrap(), &buffers)?);
+    if let Some(name) = module {
+        let mut project = Project::for_file(&buffers, &path).map_err(|d| d.render())?;
+        project.check_named(&path, name)?;
+        for note in &project.unchecked {
+            eprintln!("{note}");
+        }
+        println!("{name}");
         return Ok(());
     }
-    let ty = Project::for_file(&buffers, &path)
-        .map_err(|d| d.render())?
+    if path.file_name().is_some_and(|n| n == "package.yax") {
+        let mut unchecked = BTreeSet::new();
+        let ty = package::check(path.parent().unwrap(), &buffers, &mut unchecked)?;
+        for note in unchecked {
+            eprintln!("{note}");
+        }
+        println!("{ty}");
+        return Ok(());
+    }
+    let mut project = Project::for_file(&buffers, &path).map_err(|d| d.render())?;
+    let ty = project
         .load(&path, &path.with_extension("nix"))
         .map_err(|d| d.render())?;
+    for note in &project.unchecked {
+        eprintln!("{note}");
+    }
     println!("{ty}");
     Ok(())
 }
@@ -321,7 +341,7 @@ fn run() -> CliResult<()> {
         Some(Command::Update { directory, inputs }) => {
             prepare::update(&directory, &inputs).map_err(|e| e.to_string())
         }
-        Some(Command::Check { file }) => check_file(&entry(&file)),
+        Some(Command::Check { file, module }) => check_file(&entry(&file), module.as_deref()),
         Some(Command::Compile {
             file,
             output,

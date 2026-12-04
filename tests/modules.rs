@@ -1,0 +1,233 @@
+mod support;
+use serde_json::json;
+use support::{Workspace, fails, ok};
+
+fn example(w: &Workspace) {
+    for (path, text) in [
+        (
+            "package.yax",
+            include_str!("../examples/modules/package.yax"),
+        ),
+        ("root.yax", include_str!("../examples/modules/root.yax")),
+        (
+            "features/schema.yax",
+            include_str!("../examples/modules/features/schema.yax"),
+        ),
+        (
+            "features/machine/accounts.yax",
+            include_str!("../examples/modules/features/machine/accounts.yax"),
+        ),
+        (
+            "features/machine/editor.yax",
+            include_str!("../examples/modules/features/machine/editor.yax"),
+        ),
+    ] {
+        w.write(path, text);
+    }
+}
+
+#[test]
+fn distributed_options_follow_the_destination_and_discovery_membership() {
+    let w = Workspace::new();
+    example(&w);
+    ok(w.cli(&["check", ".", "--module", "pkg::root::Configuration"]));
+    for path in ["root.yax", "features/machine/accounts.yax"] {
+        let formatted = ok(w.stdin(&["fmt", "-"], w.read(path).as_bytes()));
+        assert_eq!(formatted, ok(w.stdin(&["fmt", "-"], formatted.as_bytes())));
+        w.write(path, &formatted);
+    }
+    let accounts = w.read("features/machine/accounts.yax");
+    // Both accounts still exist. Only the location of the greeting declaration changes.
+    w.write(
+        "features/machine/accounts.yax",
+        &accounts
+            .replace("greeting: Opt::new(Lines {}),", "")
+            .replace(
+                "options: { banner: Opt::new(Lines {}) }",
+                "options: { banner: Opt::new(Lines {}), greeting: Opt::new(Lines {}) }",
+            ),
+    );
+    fails(w.cli(&["check"]), "homes.alice.greeting");
+    w.write("features/machine/accounts.yax", &accounts);
+    let editor = w.read("features/machine/editor.yax");
+    w.write(
+        "features/machine/editor.yax",
+        &editor.replace("\"Welcome, Alice\"", "42"),
+    );
+    fails(
+        w.cli(&["check"]),
+        "homes.alice.banner expects String, found Int",
+    );
+    w.write("features/machine/editor.yax", &editor);
+    w.write(
+        "features/machine/extra.yax",
+        "pub module pkg::machine::Extra { missing: true }",
+    );
+    fails(w.cli(&["check"]), "no option declaration for missing");
+    w.write(
+        "features/machine/extra.yax",
+        "module Private { missing: true }",
+    );
+    ok(w.cli(&["check"]));
+}
+
+#[test]
+fn checks_each_import_contract_and_keeps_lexical_captures() {
+    let w = Workspace::new();
+    let src = r#"
+interface Project extends Module<Dyn> { port: Int }
+interface Base extends Module<Dyn> {}
+module Leaf({ port, ... }) { service: port }
+module Mid({ ... }: Base) { import modules [Leaf]; }
+module Root({ ... }: Project) {
+    import modules [Mid];
+    options: { service: Opt::new(Int {}) }
+}
+Root"#;
+    w.write("a.yax", src);
+    fails(w.cli(&["check", "a.yax"]), "module argument port");
+    w.write("a.yax", &src.replace("({ ... }: Base)", "({ ... })"));
+    ok(w.cli(&["check", "a.yax"]));
+    w.write(
+        "a.yax",
+        &src.replace(
+            "module Leaf({ port, ... })",
+            "module Leaf({ port, ... }: Project)",
+        ),
+    );
+    fails(w.cli(&["check", "a.yax"]), "requires argument port");
+    w.write(
+        "a.yax",
+        r#"let mk = value => module {
+      options: { result: Opt::new(Lines {}) }, config: { result: value }
+    }; in mk("captured")"#,
+    );
+    ok(w.cli(&["compile", "a.yax"]));
+    assert_eq!(
+        w.eval("(import ./a.nix {}).config.result"),
+        json!("captured")
+    );
+    w.write("a.yax", "module Bad { options: {}, value: 1 }");
+    fails(w.cli(&["check", "a.yax"]), "under config");
+    w.write("a.yax", "module Bad {} struct Bad {}");
+    fails(w.cli(&["check", "a.yax"]), "duplicate");
+}
+
+#[test]
+fn declared_read_write_and_merge_types_survive_foreign_imports() {
+    let w = Workspace::new();
+    w.write("foreign.nix", "{ ... }: {}");
+    let src = r#"module Root({ config, lib, ... }) {
+      import modules [./foreign.nix];
+      options: { names: Opt::new(JoinedLines {}), label: Opt::new(Lines {}) },
+      config: lib.mkIf(true, {
+        names: lib.mkBefore(["a"]), label: config.names, foreign.setting: config.foreign.value,
+      })
+    } Root"#;
+    w.write("a.yax", src);
+    let out = w.cli(&["check", "a.yax"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unchecked option foreign.setting"));
+    ok(out);
+    w.write(
+        "a.yax",
+        &src.replace("lib.mkBefore([\"a\"])", "lib.mkBefore(\"bad\")"),
+    );
+    fails(
+        w.cli(&["check", "a.yax"]),
+        "expects List<String>, found String",
+    );
+    w.write(
+        "a.yax",
+        &src.replace("label: Opt::new(Lines {})", "label: Opt::new(Int {})"),
+    );
+    fails(w.cli(&["check", "a.yax"]), "expects Int, found String");
+    w.write("a.yax", &src.replace("lib.mkIf(true", "lib.mkIf(0"));
+    fails(w.cli(&["check", "a.yax"]), "expected Bool, found Int");
+    w.write("a.yax","module A { options: { x: Opt::new(Lines {}) } } module B { options: { x: Opt::new(Str {}) } } module { import modules [A,B]; }");
+    fails(
+        w.cli(&["check", "a.yax"]),
+        "incompatible merge policies for x",
+    );
+}
+
+#[test]
+fn imports_are_early_and_native_input_references_survive_export() {
+    let w = Workspace::new();
+    w.write(
+        "a.yax",
+        "module({ config, ... }) { import modules [config.module]; }",
+    );
+    fails(w.cli(&["check", "a.yax"]), "config is unavailable");
+    w.write(
+        "a.yax",
+        "module({ ... }@args) { import modules [args.config.module]; }",
+    );
+    fails(w.cli(&["check", "a.yax"]), "config is unavailable");
+    w.write("a.yax","module({ config, ... }) { import modules [module { y: config.x }]; options: {x: Opt::new(Int {}), y: Opt::new(Int {})}, config: {x: 42} }");
+    ok(w.cli(&["check", "a.yax"]));
+    w.write("a.yax","module({ site, ... }) { import modules [site.module]; _module.args.site.module: ./late.nix }");
+    fails(
+        w.cli(&["check", "a.yax"]),
+        "_module.args.site is unavailable",
+    );
+    let w = Workspace::new();
+    w.write(
+        "dep/package.yax",
+        r#"pub module Shared { options: { title: Opt::new(Lines {}) }, config: { title: "linked" } }
+        { package: { name: "dep", version: "1.0.0" }, outputs: _ => {} }"#,
+    );
+    w.write(
+        "package.yax",
+        r#"pub module Root { import modules [input::dep::Shared]; }
+        { package: { name: "root", version: "1.0.0" }, inputs.dep.path: "./dep", export.flake: true,
+          outputs: _ => { root: Root } }"#,
+    );
+    ok(w.cli(&["export", ".", "-o", "release"]));
+    let flake = w.read("release/flake.nix");
+    assert!(!flake.contains(w.0.to_str().unwrap()));
+    assert_eq!(w.eval("let root = ((import ./release/flake.nix).outputs { self = {}; }).root; in (builtins.head (root {}).imports {}).config.title"),json!("linked"));
+}
+
+#[test]
+fn deferred_requirements_are_checked_where_selected() {
+    let w = Workspace::new();
+    let src = include_str!("fixtures/module-policies.yax");
+    w.write("root.yax", src);
+    ok(w.cli(&["compile", "root.yax"]));
+    w.write(
+        "root.yax",
+        &src.replace("modules: [HomeSchema]", "modules: []"),
+    );
+    fails(w.cli(&["check", "root.yax"]), "homes.alice.greeting");
+    w.write(
+        "root.yax",
+        &src.replace("Welcome({ who, ... })", "Welcome({ whoops, ... })")
+            .replace("greeting: who", "greeting: whoops"),
+    );
+    fails(w.cli(&["check", "root.yax"]), "module argument whoops");
+    w.write(
+        "root.yax",
+        &src.replace("template: Welcome", "template: 123"),
+    );
+    fails(w.cli(&["check", "root.yax"]), "option template");
+}
+
+#[test]
+fn nested_module_captures_keep_the_importing_argument_type() {
+    let w = Workspace::new();
+    let src = r#"
+interface Args extends Module<Dyn> { port: Int }
+module Schema { options: { homes: Opt::new(AttrsOfSubmodules {}) } }
+module Settings({ port, ... }) { homes.alice: module {
+  options: { port: Opt::new(Int {}) }, config: { port: port }
+} }
+module Root({ ... }: Args) { import modules [Settings,Schema]; }
+Root"#;
+    w.write("root.yax", src);
+    ok(w.cli(&["check", "root.yax"]));
+    w.write("root.yax", &src.replace("port: Int }", "port: String }"));
+    fails(
+        w.cli(&["check", "root.yax"]),
+        "homes.alice.port expects Int, found String",
+    );
+}

@@ -1,4 +1,5 @@
 [
+  (module_body)
   (struct_declaration)
   (impl_block)
   (interface_declaration)
