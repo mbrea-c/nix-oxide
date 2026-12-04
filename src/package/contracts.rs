@@ -33,15 +33,15 @@ fn uses(expr: &Expr, scope: &Scope, paths: &mut Paths) {
         Form::Let(bindings, body) => {
             let mut local = scope.clone();
             for (n, _) in bindings {
-                local.remove(n);
+                local.remove(&n.name);
             }
             for _ in 0..bindings.len() {
                 let mut changed = false;
                 for (n, v) in bindings {
-                    if !local.contains_key(n)
+                    if !local.contains_key(&n.name)
                         && let Some(p) = selection(v, &local)
                     {
-                        local.insert(n.clone(), p);
+                        local.insert(n.name.clone(), p);
                         changed = true;
                     }
                 }

@@ -283,6 +283,7 @@ pub fn scan(source: &str) -> impl Iterator<Item = Result<Token<'_>>> {
     })))
 }
 
+pub const ATTR_ASSIGNMENT: &str = "expected ':' for an attribute value, found '='";
 pub const KEYWORDS: &[&str] = &[
     "type", "let", "in", "if", "then", "else", "true", "false", "as", "import", "enum", "match",
 ];
@@ -354,6 +355,8 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
     let mut implementations = Vec::new();
     let mut aliases = BTreeMap::new();
     let mut interfaces = BTreeMap::new();
+    let mut member_names = BTreeMap::new();
+    let mut type_names = BTreeMap::new();
     let mut declaration_ends = Vec::new();
     let mut modules = BTreeMap::new();
     let mut imports = Vec::new();
@@ -493,11 +496,13 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                         },
                     );
                 }
+                type_names.insert(name.clone(), key.span.clone());
                 if keyword.text == "struct" {
                     p.open_fields(false)?;
                     let mut fields = BTreeMap::new();
                     while !p.take("}") {
                         let field = p.key()?;
+                        member_names.insert((name.clone(), field.name.clone()), field.span.clone());
                         p.expect(":")?;
                         if field.name == "__methods"
                             || fields
@@ -519,7 +524,7 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
                         },
                     );
                 } else if keyword.text == "enum" {
-                    aliases.insert(name, p.enum_declaration(key)?);
+                    aliases.insert(name, p.enum_declaration(key, &mut member_names)?);
                 } else if keyword.text == "type" {
                     p.expect("=")?;
                     aliases.insert(name, p.annotation(TypeContext::Alias)?);
@@ -545,6 +550,8 @@ pub fn parse_tokens(tokens: Vec<Token<'_>>, mark: &mut dyn FnMut(usize, NameRole
         return Err(p.error("expected end of file"));
     }
     Ok(File {
+        member_names,
+        type_names,
         implementations,
         modules,
         imports,
@@ -688,11 +695,19 @@ impl<'a> Parser<'a, '_> {
         }
         Ok(())
     }
-    fn enum_declaration(&mut self, key: AttributeKey) -> Result<Annotation> {
+    fn enum_declaration(
+        &mut self,
+        key: AttributeKey,
+        sites: &mut BTreeMap<(String, String), Span>,
+    ) -> Result<Annotation> {
         self.open_fields(false)?;
         let mut variants = BTreeMap::new();
         while !self.take("}") {
             let variant = self.named_key(NameRole::Variant)?;
+            sites.insert(
+                (key.name.clone(), variant.name.clone()),
+                variant.span.clone(),
+            );
             let mut fields = BTreeMap::new();
             if self.cur().text == "{" {
                 self.open_fields(true)?;
@@ -1103,7 +1118,7 @@ impl<'a> Parser<'a, '_> {
             let value = if self.take(":") {
                 self.expr()?
             } else if self.cur().text == "=" {
-                return Err(self.error("expected ':' for an attribute value, found '='"));
+                return Err(self.error(ATTR_ASSIGNMENT));
             } else {
                 let name = &key[0].name;
                 if key.len() != 1
@@ -1436,7 +1451,7 @@ impl<'a> Parser<'a, '_> {
                 if matches!(value.form, Form::Lambda(..)) {
                     (self.mark)(span.start, NameRole::Function);
                 }
-                bindings.push((name, value));
+                bindings.push((AttributeKey { name, span }, value));
                 self.expect(";")?;
             }
             Form::Let(bindings, Box::new(self.expression(constructor)?))

@@ -763,18 +763,7 @@ impl Checker<'_> {
         {
             return self.named_method(target, &value, None, key, access);
         }
-        if unbound
-            && matches!(
-                value.ty,
-                Type::Dyn
-                    | Type::View(..)
-                    | Type::Intersection(..)
-                    | Type::Contract(..)
-                    | Type::OpenRecord(..)
-                    | Type::Attrs(_)
-                    | Type::Bound(..)
-            )
-        {
+        if unbound && !value.ty.allows_unbound() {
             return Err(Error::at(
                 key.span.clone(),
                 "unbound extraction requires a known concrete receiver",

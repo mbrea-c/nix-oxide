@@ -65,40 +65,98 @@ impl Receiver {
 }
 
 struct Builtin {
+    name: &'static str,
     receiver: Receiver,
     implementation: &'static str,
 }
 
-fn builtin(name: &str) -> Option<Builtin> {
-    use Receiver::*;
-    let (receiver, implementation) = match name {
-        "add" => (Additive, "a: b: a + b"),
-        "append" => (List, "a: b: a ++ b"),
-        "equal" => (Any, "a: b: a == b"),
-        "different" => (Any, "a: b: a != b"),
-        "map" => (List, "xs: f: builtins.map f xs"),
-        "filter" => (List, "xs: f: builtins.filter f xs"),
-        "any" => (List, "xs: f: builtins.any f xs"),
-        "all" => (List, "xs: f: builtins.all f xs"),
-        "length" => (List, "xs: _: builtins.length xs"),
-        "fold" => (List, "xs: initial: step: builtins.foldl' step initial xs"),
-        "toAttrs" => (List, "xs: _: builtins.listToAttrs xs"),
-        "keys" => (Attrs, "attrs: _: builtins.attrNames attrs"),
-        "values" => (Attrs, "attrs: _: builtins.attrValues attrs"),
-        "mapAttrs" => (Attrs, "attrs: f: builtins.mapAttrs f attrs"),
-        "readFile" => (PathLike, "path: _: builtins.readFile path"),
-        "readDir" => (PathLike, "path: _: builtins.readDir path"),
-        "baseNameOf" => (PathLike, "path: _: builtins.baseNameOf path"),
-        "replaceStrings" => (String, "s: from: to: builtins.replaceStrings from to s"),
-        "fromJSON" => (String, "s: _: builtins.fromJSON s"),
-        "toString" => (Stringable, "x: _: builtins.toString x"),
-        "toJSON" => (Json, "x: _: builtins.toJSON x"),
-        _ => return None,
-    };
-    Some(Builtin {
+const fn method(name: &'static str, receiver: Receiver, implementation: &'static str) -> Builtin {
+    Builtin {
+        name,
         receiver,
         implementation,
-    })
+    }
+}
+
+const METHODS: &[Builtin] = &[
+    method("add", Receiver::Additive, "a: b: a + b"),
+    method("append", Receiver::List, "a: b: a ++ b"),
+    method("equal", Receiver::Any, "a: b: a == b"),
+    method("different", Receiver::Any, "a: b: a != b"),
+    method("map", Receiver::List, "xs: f: builtins.map f xs"),
+    method("filter", Receiver::List, "xs: f: builtins.filter f xs"),
+    method("any", Receiver::List, "xs: f: builtins.any f xs"),
+    method("all", Receiver::List, "xs: f: builtins.all f xs"),
+    method("length", Receiver::List, "xs: _: builtins.length xs"),
+    method(
+        "fold",
+        Receiver::List,
+        "xs: initial: step: builtins.foldl' step initial xs",
+    ),
+    method("toAttrs", Receiver::List, "xs: _: builtins.listToAttrs xs"),
+    method(
+        "keys",
+        Receiver::Attrs,
+        "attrs: _: builtins.attrNames attrs",
+    ),
+    method(
+        "values",
+        Receiver::Attrs,
+        "attrs: _: builtins.attrValues attrs",
+    ),
+    method(
+        "mapAttrs",
+        Receiver::Attrs,
+        "attrs: f: builtins.mapAttrs f attrs",
+    ),
+    method(
+        "readFile",
+        Receiver::PathLike,
+        "path: _: builtins.readFile path",
+    ),
+    method(
+        "readDir",
+        Receiver::PathLike,
+        "path: _: builtins.readDir path",
+    ),
+    method(
+        "baseNameOf",
+        Receiver::PathLike,
+        "path: _: builtins.baseNameOf path",
+    ),
+    method(
+        "replaceStrings",
+        Receiver::String,
+        "s: from: to: builtins.replaceStrings from to s",
+    ),
+    method("fromJSON", Receiver::String, "s: _: builtins.fromJSON s"),
+    method(
+        "toString",
+        Receiver::Stringable,
+        "x: _: builtins.toString x",
+    ),
+    method("toJSON", Receiver::Json, "x: _: builtins.toJSON x"),
+];
+
+fn builtin(name: &str) -> Option<&'static Builtin> {
+    METHODS.iter().find(|m| m.name == name)
+}
+
+pub(crate) fn method_names(ty: &Type) -> impl Iterator<Item = &'static str> + '_ {
+    METHODS
+        .iter()
+        .filter(move |m| {
+            m.receiver.accepts(ty)
+                && (m.name != "toAttrs" || matches!(ty, Type::List(t) if accepts(&entry_type(), t)))
+        })
+        .map(|m| m.name)
+}
+
+fn entry_type() -> Type {
+    Type::Record(BTreeMap::from([
+        ("name".into(), Type::String),
+        ("value".into(), Type::Dyn),
+    ]))
 }
 
 // Manifest discovery and code checked as Dyn must dispatch identically.
@@ -164,11 +222,7 @@ pub(super) fn select(
                     ),
                 ),
                 "toAttrs" => {
-                    let entry = Type::Record(BTreeMap::from([
-                        ("name".into(), Type::String),
-                        ("value".into(), Type::Dyn),
-                    ]));
-                    if !accepts(&entry, t) {
+                    if !accepts(&entry_type(), t) {
                         return Err(Error::at(
                             key.span.clone(),
                             format!(

@@ -494,10 +494,21 @@ and CLI first, then introduce `package.yax` and typed native inputs gradually.
 ## Editor support
 
 Associate `*.yax` with the language ID `yax` and configure a stdio language
-server with the command `["yax", "lsp"]`. The server provides semantic
-highlighting, publishes parse and type diagnostics, shows inferred expression
-types on hover, and supports document formatting. It checks unsaved buffers,
-including imports open in the same editor. Both formatters default to 120
+server with the command `["yax", "lsp"]`. The server checks unsaved buffers,
+including imports open in the same editor.
+
+| Editor operation | Yax support |
+| --- | --- |
+| Go to definition | Jump to a binding or parameter, import, type declaration, source-backed field, or method. Yax follows native package outputs and type re-exports when it can trace them to source. |
+| Completion | Suggest names in scope, types, import paths, fields after `.`, and methods after `:` or `::`. For example, `[1, 2]:` offers `map` and `filter`. The receiver type determines the suggestions. |
+| Code actions | Fix `{ port = 22 }` to use `:`, switch between `{ host: host }` and `{ host }`, or expand and flatten dotted attribute paths. |
+| Hover and diagnostics | Inspect inferred types and see parse and type errors as you edit. |
+
+A plain Nix import opens the `.nix` file. Its value has type `Dyn`, so the
+editor needs a Yax type to suggest its fields. Builtin methods such as `map`
+have types on hover and no Yax declaration to jump to.
+
+The CLI and LSP formatters both default to 120
 display columns. For 80 columns, use `yax fmt --max-width 80` and set the
 server command to `["yax", "lsp", "--max-width", "80"]`. A wrapped parameter
 or argument list puts each item on its own line. List literals use `[a, b]` on
@@ -525,8 +536,10 @@ supplies the colors for keywords, types, parameters, functions, properties,
 literals, comments, and operators. This works without a Tree-sitter parser. Run
 `:Inspect` on a token to see its `@lsp.type.*` highlight group.
 
-Use `K` over an expression to see its type and `:lua vim.lsp.buf.format()` to
-format the current buffer.
+Use `K` to inspect a type. Neovim exposes definition lookup through
+`vim.lsp.buf.definition()` and code actions through `vim.lsp.buf.code_action()`.
+In Insert mode, `<C-x><C-o>` requests LSP completion with Neovim’s default
+LSP omnifunc. Use `:lua vim.lsp.buf.format()` to format the buffer.
 [Neovim LSP documentation](https://neovim.io/doc/user/lsp/)
 
 ### Tree-sitter in Neovim

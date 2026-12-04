@@ -381,7 +381,7 @@ fn emit(
         Let(bindings, body) => {
             let vars = bindings
                 .iter()
-                .map(|(k, v)| format!("yax_{k} = {}; ", sub(v)))
+                .map(|(k, v)| format!("yax_{} = {}; ", k.name, sub(v)))
                 .collect::<Vec<_>>()
                 .join("");
             format!(

@@ -1,3 +1,8 @@
+mod actions;
+mod completion;
+mod definition;
+mod index;
+
 use crate::format::format;
 use crate::project::{Buffers, Project, absolute, position};
 use crate::syntax::Span;
@@ -62,8 +67,22 @@ fn byte_offset(source: &str, p: &Value) -> Option<usize> {
     (units == column).then_some(start + remaining.len())
 }
 
+type Marked = (
+    crate::syntax::File,
+    BTreeMap<usize, crate::parser::NameRole>,
+);
+
+fn marked(source: &str) -> crate::syntax::Result<Marked> {
+    let mut roles = BTreeMap::new();
+    let file = crate::parser::parse_tokens(crate::parser::lex(source)?, &mut |i, role| {
+        roles.insert(i, role);
+    })?;
+    Ok((file, roles))
+}
+
 #[derive(Default)]
 struct Documents {
+    versioned_edits: bool,
     root: Option<PathBuf>,
     text: Buffers,
     versions: BTreeMap<PathBuf, (String, i64)>,
@@ -131,13 +150,19 @@ pub fn run(width: usize) -> io::Result<()> {
                     .and_then(|uri| Url::parse(uri).ok())
                     .and_then(|url| url.to_file_path().ok())
                     .map(|p| absolute(&p));
+                docs.versioned_edits = p
+                    .pointer("/capabilities/workspace/workspaceEdit/documentChanges")
+                    .and_then(Value::as_bool)
+                    == Some(true);
                 augments_syntax = p
                     .pointer("/capabilities/textDocument/semanticTokens/augmentsSyntaxTokens")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 Ok(
                     json!({"capabilities":{"textDocumentSync":{"openClose":true,"change":1},
-                    "hoverProvider":true,"documentFormattingProvider":true,"positionEncoding":"utf-16",
+                    "hoverProvider":true,"definitionProvider":true,
+                    "completionProvider":{"triggerCharacters":[".",":"]},
+                    "codeActionProvider":{"codeActionKinds":["quickfix","refactor.rewrite"]},"documentFormattingProvider":true,"positionEncoding":"utf-16",
                     "semanticTokensProvider":{"legend":{"tokenTypes":crate::semantic::LEGEND,"tokenModifiers":[]},"full":true}},
                     "serverInfo":{"name":"yax","version":env!("CARGO_PKG_VERSION")}}),
                 )
@@ -201,6 +226,17 @@ pub fn run(width: usize) -> io::Result<()> {
                 }
                 None => Err((-32602, "expected an open file URI")),
             },
+            "textDocument/definition" => Ok(path
+                .and_then(|path| docs.definition(&path, &p["position"]))
+                .unwrap_or(Value::Null)),
+            "textDocument/completion" => Ok(json!(
+                path.and_then(|path| docs.complete(&path, &p["position"]))
+                    .unwrap_or_default()
+            )),
+            "textDocument/codeAction" => Ok(json!(
+                path.map(|path| docs.actions(&path, uri, p))
+                    .unwrap_or_default()
+            )),
             "textDocument/hover" => Ok(path
                 .and_then(|path| docs.hover(&path, &p["position"]))
                 .unwrap_or(Value::Null)),

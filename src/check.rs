@@ -1019,7 +1019,7 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
             }
             free_variables(body, &mut inner);
             for (name, _) in bindings {
-                inner.retain(|(v, _)| *v != name);
+                inner.retain(|(v, _)| *v != name.name);
             }
             names.extend(inner);
         }
@@ -1087,11 +1087,11 @@ fn free_variables<'a>(expr: &'a Expr, names: &mut BTreeSet<(&'a str, Access<'a>)
     }
 }
 
-fn binding_order(bindings: &[(String, Expr)]) -> Result<Vec<usize>> {
+fn binding_order(bindings: &[(AttributeKey, Expr)]) -> Result<Vec<usize>> {
     let indices: BTreeMap<_, _> = bindings
         .iter()
         .enumerate()
-        .map(|(i, (n, _))| (n.as_str(), i))
+        .map(|(i, (n, _))| (n.name.as_str(), i))
         .collect();
     let mut dependents = vec![Vec::new(); bindings.len()];
     let mut pending = Vec::new();
@@ -1127,7 +1127,7 @@ fn binding_order(bindings: &[(String, Expr)]) -> Result<Vec<usize>> {
         let (name, expr) = &bindings[i];
         return Err(Error::at(
             expr.span.clone(),
-            format!("type of {name} depends on a recursive let binding"),
+            format!("type of {} depends on a recursive let binding", name.name),
         ));
     }
     Ok(order)
@@ -1248,7 +1248,7 @@ pub fn retain_outputs(expr: &mut Expr) {
                 loop {
                     let size = names.len();
                     for (k, v) in bindings.iter() {
-                        if names.iter().any(|(n, _)| n == k) {
+                        if names.iter().any(|(n, _)| *n == k.name) {
                             free_variables(v, &mut names);
                         }
                     }
@@ -1261,7 +1261,7 @@ pub fn retain_outputs(expr: &mut Expr) {
                     .map(|(n, _)| n.to_owned())
                     .collect::<BTreeSet<_>>()
             };
-            bindings.retain(|(k, _)| keep.contains(k));
+            bindings.retain(|(k, _)| keep.contains(&k.name));
             if bindings.is_empty() {
                 *expr = *body.clone();
             }
@@ -1275,15 +1275,15 @@ pub fn retain_outputs(expr: &mut Expr) {
     }
 }
 
-fn output_lambda(e: &Expr) -> Option<Span> {
+pub(crate) fn output_lambda(e: &Expr) -> Option<(&LambdaParam, &Expr)> {
     match &e.form {
         Form::Let(_, body) => output_lambda(body),
         Form::Record(record) => record.fields.iter().find_map(|(keys, value)| {
             if keys.len() == 1
                 && keys[0].name == "outputs"
-                && let Form::Lambda(_, body) = &value.form
+                && let Form::Lambda(param, body) = &value.form
             {
-                Some(body.span.clone())
+                Some((param, body.as_ref()))
             } else {
                 None
             }
@@ -1389,7 +1389,7 @@ impl<'a> Checker<'a> {
             type_scope: Types::new(),
             context,
             input_body: if path.file_name().is_some_and(|n| n == "package.yax") {
-                output_lambda(&file.body)
+                output_lambda(&file.body).map(|(_, body)| body.span.clone())
             } else {
                 None
             },
@@ -1670,7 +1670,8 @@ impl<'a> Checker<'a> {
                 let mut local = env.clone();
                 let mut out = std::string::String::from("(let ");
                 for i in binding_order(bindings)? {
-                    let (name, value) = &bindings[i];
+                    let (key, value) = &bindings[i];
+                    let name = &key.name;
                     let v = self.expr(value, &local)?;
                     out.push_str(&format!("yax_{name} = {}; ", v.nix));
                     local.insert(name.clone(), v.ty);

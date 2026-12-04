@@ -143,6 +143,17 @@ impl<'a> Project<'a> {
         target
     }
 
+    // A partially typed selection can fail after its receiver has already been checked.
+    pub fn expression_type(&mut self, path: &Path, target: &Span) -> Option<Type> {
+        let mut result = None;
+        let _ = self.load_with_types(path, &path.with_extension("nix"), &mut |span, ty| {
+            if span == target {
+                result = Some(ty.clone());
+            }
+        });
+        result
+    }
+
     fn load_with_types(
         &mut self,
         path: &Path,

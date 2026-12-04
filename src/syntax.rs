@@ -117,6 +117,21 @@ fn display_parameters(ids: &[String], body: &Type) -> String {
         .join(", ")
 }
 
+impl Type {
+    pub fn allows_unbound(&self) -> bool {
+        !matches!(
+            self,
+            Self::Dyn
+                | Self::View(..)
+                | Self::Intersection(..)
+                | Self::Contract(..)
+                | Self::OpenRecord(..)
+                | Self::Attrs(_)
+                | Self::Bound(..)
+        )
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -315,6 +330,8 @@ pub struct File {
     pub imports: Vec<TypeImport>,
     pub type_only: bool,
     pub interfaces: BTreeMap<String, Interface>,
+    pub member_names: BTreeMap<(String, String), Span>,
+    pub type_names: BTreeMap<String, Span>,
     pub declaration_ends: Vec<usize>,
     pub aliases: BTreeMap<String, Annotation>,
     pub body: Expr,
@@ -399,7 +416,7 @@ pub enum Form {
     Variant(AttributeKey, AttributeKey, Fields),
     Match(Box<Expr>, Vec<MatchArm>),
     Method(Box<Expr>, AttributeKey, MethodAccess),
-    Let(Vec<(String, Expr)>, Box<Expr>),
+    Let(Vec<(AttributeKey, Expr)>, Box<Expr>),
     Lambda(LambdaParam, Box<Expr>),
     Lookup(String),
     ImportLookup(Box<Expr>),

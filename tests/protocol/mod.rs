@@ -1,3 +1,5 @@
+mod editing;
+
 use crate::support::{Workspace, ok};
 use serde_json::{Value, json};
 use url::Url;

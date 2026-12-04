@@ -164,7 +164,7 @@ impl NamedType {
             .keys()
             .any(|op| op.rsplit("::").next() == Some(&encoded))
     }
-    fn choose(
+    pub(crate) fn choose(
         &self,
         contract: Option<&str>,
         name: &str,

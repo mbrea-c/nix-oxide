@@ -106,6 +106,7 @@ pub struct Context {
     pub originals: BTreeMap<String, Api>,
     pub instance: String,
     pub extensions: BTreeMap<String, BTreeMap<String, (Type, PathBuf)>>,
+    pub input_roots: BTreeMap<String, PathBuf>,
     pub package_roots: BTreeMap<String, PathBuf>,
     pub discovery_roots: Vec<PathBuf>,
     pub files: BTreeSet<PathBuf>,
@@ -402,6 +403,56 @@ impl Context {
         types
     }
 
+    pub(crate) fn type_module(
+        &self,
+        path: &Path,
+        module: &[String],
+        name: &str,
+        buffers: &Buffers,
+        span: &Span,
+    ) -> Result<(PathBuf, bool)> {
+        let fail = |message| Error::at(span.clone(), message);
+        let root = package_root(path)
+            .or(self.root.as_deref())
+            .ok_or_else(|| fail("pkg:: requires package.yax".into()))?;
+        let mut qualified = module.to_vec();
+        qualified.push(name.to_owned());
+        if let Some(site) = self.exports.get(&qualified) {
+            return Ok((site.path.clone(), true));
+        }
+        let mut target = root.join("package.yax");
+        for (i, part) in module.iter().enumerate() {
+            let parent = parse_module(buffers, &target, span)?;
+            let public = parent
+                .modules
+                .get(part)
+                .ok_or_else(|| fail(format!("undeclared module {part}")))?;
+            if !public && i != 0 && path != target && !path.starts_with(target.with_extension("")) {
+                return Err(fail(format!("private module {part}")));
+            }
+            target = child(root, &module[..=i]);
+        }
+        Ok((target, false))
+    }
+
+    pub(crate) fn visible_type(
+        &self,
+        from: &Path,
+        target: &Path,
+        name: &str,
+        provider: &File,
+        exported: bool,
+    ) -> bool {
+        let export = provider.public_paths.get(name);
+        exported
+            || (export.is_none_or(|entry| entry.segments.len() == 1)
+                && (from.starts_with(target.with_extension(""))
+                    || package_root(from)
+                        .or(self.root.as_deref())
+                        .is_some_and(|r| target == r.join("package.yax"))
+                    || export.is_some()))
+    }
+
     pub fn imported(
         &self,
         file: &File,
@@ -427,33 +478,8 @@ impl Context {
                         .get(&name.name)
                         .cloned()
                 } else {
-                    let root = package_root(path)
-                        .or(self.root.as_deref())
-                        .ok_or_else(|| fail("pkg:: requires package.yax".into()))?;
-                    let module = &item.path[1..];
-                    let mut qualified = module.to_vec();
-                    qualified.push(name.name.clone());
-                    let site = self.exports.get(&qualified);
-                    let mut target = root.join("package.yax");
-                    if let Some(site) = site {
-                        target = site.path.clone();
-                    } else {
-                        for (i, part) in module.iter().enumerate() {
-                            let parent = parse_module(buffers, &target, &item.span)?;
-                            let public = parent
-                                .modules
-                                .get(part)
-                                .ok_or_else(|| fail(format!("undeclared module {part}")))?;
-                            if !public
-                                && i != 0
-                                && path != target
-                                && !path.starts_with(target.with_extension(""))
-                            {
-                                return Err(fail(format!("private module {part}")));
-                            }
-                            target = child(root, &module[..=i]);
-                        }
-                    }
+                    let (target, exported) =
+                        self.type_module(path, &item.path[1..], &name.name, buffers, &item.span)?;
                     if !providers.contains_key(&target) {
                         if target == path || !active.insert(target.clone()) {
                             return Err(fail(format!(
@@ -471,13 +497,9 @@ impl Context {
                         providers.insert(target.clone(), (provider, types));
                     }
                     let (provider, types) = &providers[&target];
-                    let export = provider.public_paths.get(&name.name);
-                    let visible = site.is_some()
-                        || (export.is_none_or(|entry| entry.segments.len() == 1)
-                            && (path.starts_with(target.with_extension(""))
-                                || target == root.join("package.yax")
-                                || export.is_some()));
-                    visible.then(|| types.get(&name.name).cloned()).flatten()
+                    self.visible_type(path, &target, &name.name, provider, exported)
+                        .then(|| types.get(&name.name).cloned())
+                        .flatten()
                 };
                 let ty = ty.ok_or_else(|| {
                     Error::at(

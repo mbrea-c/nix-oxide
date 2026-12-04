@@ -45,7 +45,7 @@ fn resolve<'a>(expr: &'a Expr, env: &BTreeMap<&'a str, NameRole>, roles: &mut Ro
                 } else {
                     NameRole::Variable
                 };
-                local.insert(name, role);
+                local.insert(&name.name, role);
             }
             for (_, value) in bindings {
                 resolve(value, &local, roles, false);

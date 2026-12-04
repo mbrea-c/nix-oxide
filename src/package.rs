@@ -451,6 +451,9 @@ impl Graph {
                     .insert(name.clone(), apis[original].clone());
             }
             for (name, child) in &node.edges {
+                if let Some(root) = context.package_roots.get(child) {
+                    context.input_roots.insert(name.clone(), root.clone());
+                }
                 let api = if let Some(public) = apis.get(child) {
                     public.clone()
                 } else {
